@@ -1,0 +1,14 @@
+# Your own record of calls, its signing keys and the search index: never committed
+ledger/
+cache/
+# Machine-specific settings (paths, keychain item names)
+tandem.local.json
+# Working drafts and backups
+agy-draft/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+# Your own project notes for the brief (names, paths, to-dos): never committed
+projects/overlays.json
+projects/now/

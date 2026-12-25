@@ -1,0 +1,1333 @@
+#!/usr/bin/env python3
+"""Tandem: one small MCP server that lets Claude Code, Antigravity (agy),
+Grok and Ollama call each other. No dependencies; runs on the system Python.
+
+    tandem_mcp.py --host claude   # registered in Claude Code: offers ask_agy, ask_grok, ask_ollama
+    tandem_mcp.py --host agy      # registered in Antigravity: offers ask_claude, ask_grok, ask_ollama
+    tandem_mcp.py --host grok     # registered in Grok: offers ask_claude, ask_agy, ask_ollama
+    tandem_mcp.py --host cli      # terminal / future clients: offers every seat
+
+The cloud agents are called read-only (plan mode): they can read files and
+answer, but cannot edit, run commands or send anything. An agent that was itself
+called through tandem may not call another cloud agent, so they cannot loop on each
+other (it may still use the local Ollama model).
+
+Every call that reaches a model, answered or failed, is one line in ledger/ledger.jsonl: hash-chained and
+signed with that model seat's own Ed25519 key. Check it with:  tandem_mcp.py --verify
+
+Each seat call is prefixed with a short project brief for that call's folder.
+Print one with:  tandem_mcp.py --brief [folder]
+"""
+import array
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat as statmod
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import project_brief
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_local_settings():
+    """Machine-specific settings live in tandem.local.json beside this file (never committed): a flat
+    object of TANDEM_* names and values. A value already set in the environment wins."""
+    try:
+        with open(os.path.join(HERE, "tandem.local.json"), encoding="utf-8") as f:
+            for k, v in json.load(f).items():
+                if isinstance(k, str) and isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                    os.environ.setdefault(k, str(v))
+                else:
+                    sys.stderr.write(f"tandem: tandem.local.json: {k!r} ignored (its value must be text or a number)\n")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        sys.stderr.write(f"tandem: tandem.local.json ignored: {e}\n")
+
+
+_load_local_settings()
+OLLAMA_URL = os.environ.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434")
+DEFAULT_OLLAMA_MODEL = os.environ.get("TANDEM_OLLAMA_MODEL", "qwen2.5:0.5b")
+XAI_URL = os.environ.get("XAI_BASE_URL", "https://api.x.ai").rstrip("/")
+DEFAULT_GROK_MODEL = os.environ.get("TANDEM_GROK_MODEL", "grok-4.7")
+LEDGER_DIR = os.environ.get("TANDEM_LEDGER_DIR", os.path.join(HERE, "ledger"))
+LEDGER = os.path.join(LEDGER_DIR, "ledger.jsonl")
+KEYS_DIR = os.path.join(LEDGER_DIR, "keys")
+SIG_NAMESPACE = "tandem-ledger-v1"
+# Optional: a Verified Work Record checkout (https://vwrec.com). With it, every call is also filed
+# under the right project in your work record. Without it, tandem still works and still signs its ledger.
+VWR_DIR = os.environ.get("TANDEM_VWR_DIR", os.path.join(HOME, ".vwr", "app"))
+VWR_CHANNEL = os.environ.get("TANDEM_VWR_CHANNEL", "http://127.0.0.1:4400")
+START_CWD = os.getcwd()
+# kept in the home folder, away from the ledger, so a swapped ledger does not bring its own anchor
+ANCHOR = os.environ.get("TANDEM_ANCHOR", os.path.join(LEDGER_DIR, "anchor.json") if os.environ.get("TANDEM_LEDGER_DIR") else os.path.join(HOME, ".tandem", "anchor.json"))
+TIMEOUT = int(os.environ.get("TANDEM_TIMEOUT", "300"))
+NESTED = os.environ.get("TANDEM_DEPTH") is not None
+MAX_OUT = 60000
+# Optional: a folder (say, on an external drive) that must hold every temp file and worktree.
+# When it is set and missing, tandem stops instead of quietly writing somewhere else.
+SCRATCH = os.environ.get("TANDEM_SCRATCH", "").strip()
+
+
+def _use_scratch():
+    if not SCRATCH:
+        return
+    if not os.path.isdir(SCRATCH):
+        raise SystemExit(f"TANDEM_SCRATCH ({SCRATCH}) is not there. Tandem will not write temp files anywhere else.")
+    tmp = os.path.join(SCRATCH, "tandem-tmp")
+    os.makedirs(tmp, exist_ok=True)
+    os.environ["TMPDIR"] = tmp
+    tempfile.tempdir = tmp
+
+
+_use_scratch()
+
+HOST = "claude"
+if "--host" in sys.argv:
+    HOST = sys.argv[sys.argv.index("--host") + 1]
+
+
+def find(name):
+    return (
+        shutil.which(name)
+        or next(
+            (p for p in (f"{HOME}/.local/bin/{name}", f"/opt/homebrew/bin/{name}") if os.path.exists(p)),
+            None,
+        )
+    )
+
+
+def _run(*a, **kw):
+    """subprocess.run, detached from the terminal's process group: Ctrl-C or a closed window signals the
+    bridge, which decides what to do, and never a half-finished ssh-keygen or git."""
+    kw.setdefault("start_new_session", True)
+    return subprocess.run(*a, **kw)
+
+
+def workdir_for(cwd):
+    """The folder a call runs in. VWR files Claude and Antigravity work by this folder."""
+    if cwd is None:
+        return START_CWD if os.path.isdir(START_CWD) else HOME
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        raise RuntimeError(f"folder not found: {cwd!r}. Pass the absolute path of a folder that exists. "
+                           "Nothing was run, so nothing was filed under the wrong project.")
+    return os.path.abspath(cwd)
+
+
+def _shortcuts():
+    """Links in ~/code that point at real folders elsewhere (say, on an external drive): real path -> link."""
+    out, base = {}, os.path.join(HOME, "code")
+    try:
+        for name in os.listdir(base):
+            link = os.path.join(base, name)
+            if os.path.islink(link):
+                out[os.path.realpath(link)] = link
+    except Exception:
+        pass
+    return out
+
+
+def _forms(path):
+    """Every name one folder goes by: as typed, as it really is on disk, and through a ~/code link.
+    VWR may know a project by its ~/code link or by its real path."""
+    out = [os.path.abspath(path)]
+    try:
+        real = os.path.realpath(path)
+        if real not in out:
+            out.append(real)
+        for target, link in _shortcuts().items():
+            if real == target or real.startswith(target + os.sep):
+                alias = link + real[len(target):]
+                if alias not in out:
+                    out.append(alias)
+    except Exception:
+        pass
+    return out
+
+
+def vwr_project(folder):
+    """The VWR project slug that owns this folder, read from VWR's own project list.
+    None when no project claims it: unknown is reported as unknown, never guessed."""
+    try:
+        projects = json.load(open(os.path.join(VWR_DIR, "profile.json")))["projects"]
+    except Exception:
+        return None
+    by_path, by_code, catch_all = {}, {}, None
+    home_code = re.sub(r"[^A-Za-z0-9]", "-", HOME)
+    for pr in projects:
+        slug = pr.get("slug")
+        if not slug:
+            continue
+        if pr.get("outOfScope"):          # not a project; only the home-folder catch-all is used, below
+            if pr.get("dir") == home_code:
+                catch_all = slug
+            continue
+        d0 = pr.get("dir") or ""
+        dirs = []
+        if pr.get("codeDir"):
+            dirs.append(pr.get("codeDir"))
+        for extra in list(pr.get("codeDirs") or []) + list(pr.get("extraDirs") or []):
+            if extra:
+                dirs.append(extra)
+        if not (pr.get("sessionFile") and str(d0).endswith(".jsonl")):
+            dirs.append(d0)
+        for d in dirs:
+            if not d:
+                continue
+            if d.startswith("/"):
+                for f in _forms(d.rstrip("/")):
+                    by_path.setdefault(f, slug)
+            else:
+                by_code.setdefault(d.rstrip("/"), slug)
+    for start in _forms(folder):
+        path = start
+        while True:
+            if path in by_path:
+                return by_path[path]
+            if re.sub(r"[^A-Za-z0-9]", "-", path) in by_code:
+                return by_code[re.sub(r"[^A-Za-z0-9]", "-", path)]
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+    if catch_all and HOME in _forms(folder):
+        return catch_all                  # work done from the home folder itself, as VWR files it
+    return None
+
+
+def http_json(url, body=None, timeout=10, headers=None):
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                 headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else {}
+
+
+def sha(text):
+    return hashlib.sha256(str(text).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def canonical(entry):
+    return json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def signer_key(signer):
+    """One Ed25519 key per model seat (agy, claude, ollama), made on first use with ssh-keygen."""
+    os.makedirs(KEYS_DIR, mode=0o700, exist_ok=True)
+    key = os.path.join(KEYS_DIR, f"tandem-{signer}")
+    if not os.path.exists(key):
+        _run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"tandem-{signer}", "-f", key],
+                       check=True, stdin=subprocess.DEVNULL, capture_output=True)
+        pub = open(key + ".pub").read().split()
+        with open(os.path.join(KEYS_DIR, "allowed_signers"), "a") as f:
+            f.write(f"tandem-{signer} {pub[0]} {pub[1]}\n")
+    return key
+
+
+def ledger_lines():
+    if not os.path.exists(LEDGER):
+        return []
+    with open(LEDGER, encoding="utf-8", errors="replace") as f:   # a damaged byte is reported by verify, never a crash
+        return [l for l in f.read().split("\n") if l.strip()]
+
+
+def record(signer, fields, prompt=None, response=None):
+    """Append one signed, hash-chained line to the ledger. Never breaks the call it describes."""
+    try:
+        fields = dict(fields)
+        fields["prompt_sha256"] = None if prompt is None else sha(prompt)
+        fields["response_sha256"] = None if response is None else sha(response)
+        os.makedirs(LEDGER_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(ANCHOR), exist_ok=True)
+        with open(os.path.join(LEDGER_DIR, ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lines = ledger_lines()
+            prev, seq = "0" * 64, len(lines)
+            for line in reversed(lines):      # chain from the last line that still reads; verify flags the rest
+                try:
+                    prev = json.loads(line)["hash"]
+                    break
+                except Exception:
+                    continue
+            try:
+                anchor = json.load(open(ANCHOR))
+            except Exception:
+                anchor = None
+            if not isinstance(anchor, dict):
+                # a brand-new ledger gets its anchor from ledger_ready(); no usable anchor here means
+                # it was removed or damaged, with or without the ledger itself
+                fields["ledger_gap"] = {"anchor": "missing or unreadable", "found": len(lines)}
+            elif anchor.get("count") != len(lines) or anchor.get("head") != prev:
+                fields["ledger_gap"] = {"anchor_count": anchor.get("count"), "found": len(lines)}
+            entry = dict(fields, seq=seq, prev=prev, signer=f"tandem-{signer}", caller=HOST,
+                         ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            entry["hash"] = sha(canonical(entry))
+            for attempt in (1, 2):                   # one retry: signing is the step a record must not lose
+                try:
+                    entry["sig"] = _run(
+                        ["ssh-keygen", "-Y", "sign", "-f", signer_key(signer), "-n", SIG_NAMESPACE],
+                        input=entry["hash"].encode(), capture_output=True, check=True).stdout.decode()
+                    break
+                except subprocess.SubprocessError:
+                    if attempt == 2:
+                        raise
+            with open(LEDGER, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=True) + "\n")
+                f.flush(); os.fsync(f.fileno())
+            # the newest line's number and hash, kept apart from the ledger, so a cut-short ledger is caught
+            tmp = ANCHOR + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"count": seq + 1, "head": entry["hash"], "ts": entry["ts"]}, f)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, ANCHOR)
+        return entry
+    except Exception as e:
+        LEDGER_ERRORS.append(str(e))
+        sys.stderr.write(f"tandem: ledger write failed: {e}\n")
+        return None
+
+
+LEDGER_ERRORS = []
+
+
+def ledger_ready():
+    """No model call without a place to write it down AND a working key to sign it with."""
+    try:
+        os.makedirs(LEDGER_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(ANCHOR), exist_ok=True)
+        with open(os.path.join(LEDGER_DIR, ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)         # two servers starting at once take turns
+            fresh = not os.path.exists(os.path.join(KEYS_DIR, "allowed_signers")) and not ledger_lines() \
+                and not os.path.exists(ANCHOR)
+            with open(LEDGER, "a"):
+                pass
+            if not os.access(os.path.dirname(ANCHOR), os.W_OK):
+                raise OSError(f"cannot write in {os.path.dirname(ANCHOR)}")
+            for seat in ("agy", "claude", "ollama"):
+                _run(["ssh-keygen", "-Y", "sign", "-f", signer_key(seat), "-n", SIG_NAMESPACE],
+                               input=b"tandem-self-test", capture_output=True, check=True)
+            if fresh:                                # the very first use: an anchor for an empty ledger
+                with open(ANCHOR, "w") as f:
+                    json.dump({"count": 0, "head": "0" * 64, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"the ledger cannot be written or signed ({e}). No call was made: an unrecorded call is not allowed.")
+
+
+def verify_ledger():
+    """Check every line: order, chain, hash, the signature against that seat's own key, and the anchor."""
+    lines = ledger_lines()
+    allowed = os.path.join(KEYS_DIR, "allowed_signers")
+    anchor = None
+    try:
+        anchor = json.load(open(ANCHOR))
+    except Exception:
+        pass
+    if not isinstance(anchor, dict):
+        anchor = None
+    if not lines and not anchor and not os.path.exists(allowed):
+        print("no ledger yet"); return 0
+    prev, bad, per = "0" * 64, 0, {}
+    for n, line in enumerate(lines):
+        try:
+            e = json.loads(line)
+            sig, claimed = e.pop("sig", ""), e.pop("hash", "")
+        except Exception:
+            bad += 1; print(f"  line {n}: unreadable"); continue
+        problems = []
+        if e.get("seq") != n: problems.append("out of order")
+        if e.get("prev") != prev: problems.append("chain broken")
+        if sha(canonical(e)) != claimed: problems.append("content changed")
+        if e.get("ledger_gap"): problems.append(f"the ledger had been altered before this line was written ({e['ledger_gap']})")
+        with tempfile.NamedTemporaryFile("w", suffix=".sig", delete=False) as t:
+            t.write(sig)
+        ok = _run(["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", str(e.get("signer", "")),
+                             "-n", SIG_NAMESPACE, "-s", t.name], input=claimed.encode(), capture_output=True)
+        os.unlink(t.name)
+        if ok.returncode != 0: problems.append("bad signature")
+        prev = claimed
+        per.setdefault(str(e.get("signer")), [0, 0])[1 if problems else 0] += 1
+        if problems:
+            bad += 1; print(f"  line {n}: {', '.join(problems)}")
+    for who, (good, wrong) in sorted(per.items()):
+        print(f"  {who}: {good} verified, {wrong} failed")
+    if anchor is None:
+        bad += 1; print(f"  anchor missing ({ANCHOR}): cannot tell whether lines were removed from the end")
+    elif anchor.get("count") != len(lines) or anchor.get("head") != prev:
+        bad += 1; print(f"  anchor mismatch: expected {anchor.get('count')} lines, found {len(lines)} (lines removed or added outside the bridge)")
+    print("LEDGER OK" if not bad else f"LEDGER FAILED ({bad} problems)")
+    return 1 if bad else 0
+
+
+LIVE, STOPPING = set(), []
+
+
+class Stopped(Exception):
+    pass
+
+
+BUSY = [False]
+
+
+def on_stop(signum, frame):
+    """The bridge is being shut down. Running agents are killed at once; the call in progress then ends
+    on its own as a failure and is recorded the normal way. Nothing is raised here, so a ledger write
+    that is under way is never cut short. With no call in progress the server simply exits."""
+    STOPPING.append(signum)
+    for pid in list(LIVE):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if not BUSY[0]:
+        raise SystemExit(0)
+
+
+def stop_check():
+    if STOPPING:
+        raise RuntimeError("the bridge was stopped while this call was running")
+
+
+def run_cli(argv, cwd, stdin_text=None):
+    """Run the other agent. Returns its parsed JSON answer; anything else is a failure, never an answer."""
+    env = dict(os.environ, TANDEM_DEPTH="1")
+    folder = workdir_for(cwd)
+    stop_check()
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as fo, \
+            tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as fe, \
+            tempfile.TemporaryFile("w+", encoding="utf-8", errors="surrogatepass") as fi:
+        fi.write(stdin_text or ""); fi.flush(); fi.seek(0)
+        # output goes to files, so a helper that keeps a pipe open can never hold the answer back
+        p = subprocess.Popen(argv, cwd=folder, env=env, stdin=fi if stdin_text is not None else subprocess.DEVNULL,
+                             stdout=fo, stderr=fe, start_new_session=True)
+        LIVE.add(p.pid)
+        if STOPPING:                                 # the stop arrived between the check and the start
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        timed_out = False
+        try:
+            p.wait(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)  # helpers it started must not keep working after we answer
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=10)
+            except Exception:
+                pass
+            LIVE.discard(p.pid)
+        stop_check()
+        if timed_out:
+            raise RuntimeError(f"no answer within {TIMEOUT} seconds")
+        fo.seek(0); fe.seek(0)
+        out, err = fo.read(), fe.read()
+    if p.returncode != 0:
+        raise RuntimeError(f"exit code {p.returncode}: " + ((err or out or "").strip()[-1500:]))
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise RuntimeError("did not return a JSON answer: " + (out or "").strip()[:300])
+    if not isinstance(data, dict):
+        raise RuntimeError("returned an unexpected answer shape")
+    return data
+
+
+AGY_MODEL = os.environ.get("TANDEM_AGY_MODEL", "gemini-4-hydrogen-medium")
+DAILY_CAP = int(os.environ.get("TANDEM_DAILY_CALLS", "40"))
+
+
+def check_daily_cap(signer):
+    """Stop a runaway agent from burning the other one's plan: a ceiling on calls per seat per day."""
+    today, used = time.strftime("%Y-%m-%d", time.gmtime()), 0
+    for line in ledger_lines():
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        if e.get("signer") == f"tandem-{signer}" and e.get("tool") in ("ask_agy", "ask_claude", "ask_grok") \
+                and str(e.get("ts", "")).startswith(today):
+            used += 1
+    if used >= DAILY_CAP:
+        raise RuntimeError(f"daily limit reached: {used} calls to {signer} today (limit {DAILY_CAP}). "
+                           "Carry on without it and tell the user. The limit resets at midnight UTC.")
+
+
+def check_agy_quota(exe):
+    """Ask agy how much of the weekly allowance is left (costs no tokens). Refuse early when it is gone."""
+    try:
+        out = _run([exe, "usage", "--json"], capture_output=True, text=True, timeout=20,
+                             stdin=subprocess.DEVNULL).stdout
+        groups = json.loads(out)["command"]["data"]["groups"]
+    except Exception:
+        return                      # could not read the allowance: let the call itself decide
+    for g in groups:
+        for b in g.get("buckets", []):
+            if b.get("remaining_fraction") == 0:
+                raise RuntimeError(
+                    f"Antigravity's weekly allowance is used up (all Gemini models share it). "
+                    f"It resets at {b.get('reset_time')}. No call was made. Do not retry before then: "
+                    "carry on without Antigravity, use ask_ollama for small local jobs, and tell the user.")
+
+
+def failed(signer, tool, provider, args, folder, t0, err):
+    """A call that did not produce an answer is still written down, as a failure."""
+    record(signer, {"tool": tool, "provider": provider, "status": "failed", "error": str(err)[:300],
+                    "purpose": args.get("_purpose") or "ask",
+                    "model": None, "model_requested": args.get("model"),
+                    "cwd": folder, "project": vwr_project(args.get("_project_folder") or folder),
+                    "seconds": round(time.time() - t0, 1), "vwr": None}, prompt=args.get("prompt"))
+
+
+def ask_agy(args):
+    exe = find("agy")
+    if not exe:
+        raise RuntimeError("agy is not installed")
+    check_daily_cap("agy")
+    check_agy_quota(exe)
+    folder = workdir_for(args.get("cwd"))
+    # plan mode + sandbox = read and answer only; --no-server keeps this run (and its tools) inside
+    # this process tree, so the no-nesting guard below reaches it.
+    write = bool(args.get("_write"))      # only delegate_edit sets this, and only inside a fresh worktree
+    argv = [exe, "--mode", "accept-edits" if write else "plan", "--sandbox", "--no-server",
+            "--output-format", "json", "--print-timeout", f"{TIMEOUT}s"]
+    args = dict(args, model=args.get("model") or AGY_MODEL)   # cheaper model unless the caller asks for another
+    argv += ["--model", str(args["model"])]
+    argv += ["-p", args["prompt"]]          # agy's -p takes the next word as its value, dashes included (tested)
+    t0 = time.time()
+    try:
+        data = run_cli(argv, folder)
+        if data.get("status") != "SUCCESS":
+            raise RuntimeError(f"agy status {data.get('status')}: {str(data.get('response'))[:500]}")
+    except Exception as e:
+        failed("agy", "ask_agy", "google-antigravity", args, folder, t0, e)
+        raise
+    text = str(data.get("response") or "").strip()
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    record("agy", {
+        "tool": "ask_agy", "provider": "google-antigravity", "status": "ok",
+        "purpose": args.get("_purpose") or "ask", "mode": "edit-in-worktree" if write else "read-only",
+        # agy does not print the model that answered, so none is claimed here. VWR reads the
+        # true one from agy's own store, by the session id below.
+        "model": None, "model_requested": args.get("model"),
+        "model_source": "not observed by the bridge; read from agy's store by session",
+        "cwd": folder, "project": vwr_project(args.get("_project_folder") or folder),
+        "tokens": {"input": usage.get("input_tokens"), "output": usage.get("output_tokens")},
+        "seconds": round(time.time() - t0, 1),
+        "vwr": {"path": "agy store (measured)", "session": data.get("conversation_id")},
+    }, prompt=args["prompt"], response=text)
+    return text
+
+
+def ask_claude(args):
+    exe = find("claude")
+    if not exe:
+        raise RuntimeError("claude is not installed")
+    check_daily_cap("claude")
+    folder = workdir_for(args.get("cwd"))
+    # Read-only for real: only the three reading tools exist in this run (no Bash, no Edit, whatever
+    # the user's allow rules say), and no MCP servers load, so it cannot call another agent either.
+    write = bool(args.get("_write"))      # only delegate_edit sets this, and only inside a fresh worktree
+    argv = [exe, "-p", "--permission-mode", "acceptEdits" if write else "plan",
+            "--tools", "Read,Grep,Glob,Edit,Write" if write else "Read,Grep,Glob",
+            "--strict-mcp-config", "--output-format", "json"]
+    if args.get("model"):
+        argv += ["--model", str(args["model"])]
+    t0 = time.time()
+    try:
+        data = run_cli(argv, folder, stdin_text=args["prompt"])   # prompt on stdin: never read as a flag
+        if data.get("is_error") or data.get("type") != "result":
+            raise RuntimeError(str(data.get("result") or "claude reported an error")[:500])
+    except Exception as e:
+        failed("claude", "ask_claude", "anthropic-claude-code", args, folder, t0, e)
+        raise
+    text = str(data.get("result") or "").strip()
+    models = sorted(str(m) for m in data["modelUsage"]) if isinstance(data.get("modelUsage"), dict) else []
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    record("claude", {
+        "tool": "ask_claude", "provider": "anthropic-claude-code", "status": "ok",
+        "purpose": args.get("_purpose") or "ask", "mode": "edit-in-worktree" if write else "read-only",
+        "model": models[0] if len(models) == 1 else (models or None), "model_requested": args.get("model"),
+        "model_source": "reported by claude",
+        "cwd": folder, "project": vwr_project(args.get("_project_folder") or folder),
+        "tokens": {"input": usage.get("input_tokens"), "output": usage.get("output_tokens")},
+        "seconds": round(time.time() - t0, 1),
+        "vwr": {"path": "claude transcript (measured)", "session": data.get("session_id")},
+    }, prompt=args["prompt"], response=text)
+    return text
+
+
+def channel_ready():
+    """True when VWR's recording channel is up with Ollama registered. Starts it once if it is down."""
+    def up():
+        try:
+            urllib.request.urlopen(VWR_CHANNEL + "/p/ollama/api/version", timeout=3).read()
+            return True
+        except Exception:
+            return False
+    if up():
+        return True
+    node, cli = find("node"), os.path.join(VWR_DIR, "bin", "vwr.mjs")
+    if not node or not os.path.exists(cli):
+        return False
+    try:
+        _run([node, cli, "proxy", "start"], cwd=VWR_DIR, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=20)
+    except Exception:
+        return False
+    for _ in range(10):
+        if up():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def ollama_installed(model):
+    """What Ollama has installed under this name, read before the run. None if it is not installed."""
+    for m in http_json(OLLAMA_URL + "/api/tags").get("models", []):
+        if model in (m.get("name"), m.get("model")):
+            return m
+    return None
+
+
+def ask_ollama(args):
+    model = str(args.get("model") or DEFAULT_OLLAMA_MODEL)
+    folder = workdir_for(args.get("cwd"))
+    project = vwr_project(folder)
+    t0 = time.time()
+    try:
+        try:
+            info = ollama_installed(model)
+        except Exception as e:
+            raise RuntimeError(f"Ollama did not answer ({e}). Is the Ollama app open?")
+        if info is None:
+            raise RuntimeError(f"model {model} is not installed in Ollama. Tandem will not download models.")
+        if info.get("remote_host") or info.get("remote_model") or model.endswith(":cloud") or model.endswith("-cloud"):
+            raise RuntimeError(f"{model} runs on Ollama's cloud, not on this machine. ask_ollama is local only, "
+                               "so the text was not sent. Pick a model that is installed locally.")
+        messages = ([{"role": "system", "content": str(args["system"])}] if args.get("system") else []) + \
+                   [{"role": "user", "content": args["prompt"]}]
+        body = {"model": model, "messages": messages, "stream": False}
+        session, via, base = None, "not recorded by VWR (its recording channel is down)", OLLAMA_URL
+        if channel_ready():
+            # Always through VWR's recording channel, so no local turn goes unseen. With a known
+            # project it is bound to it; without one it waits in VWR's assign inbox.
+            session = "tandem-" + uuid.uuid4().hex[:8]
+            base, via = f"{VWR_CHANNEL}/s/{session}/p/ollama", "vwr channel (unassigned: place it in VWR's assign inbox)"
+            if project:
+                try:
+                    http_json(f"{VWR_CHANNEL}/s/{session}/_vwr/bind", {"sessionId": session, "project": project})
+                    via = "vwr channel (bound)"
+                except Exception:
+                    pass
+        stop_check()
+        try:
+            data = http_json(base + "/v1/chat/completions", body, timeout=TIMEOUT)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"Ollama error {e.code}: {e.read().decode(errors='replace')[:500]}")
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"Ollama did not answer ({e.reason}). Is the Ollama app open?")
+        if not isinstance(data, dict):
+            raise RuntimeError("Ollama returned an unexpected answer shape")
+        try:
+            text = str(data["choices"][0]["message"]["content"] or "").strip()
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError("Ollama returned an answer with no message in it")
+    except Exception as e:
+        failed("ollama", "ask_ollama", "ollama-local", args, folder, t0, e)
+        raise
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    record("ollama", {
+        "tool": "ask_ollama", "provider": "ollama-local", "status": "ok",
+        "purpose": args.get("_purpose") or "ask",
+        "model": data.get("model") or model, "model_requested": args.get("model"),
+        "model_source": "reported by ollama",
+        # the digest Ollama had installed under this name just before the run
+        "installed_tag_digest_sha256": info.get("digest"),
+        "cwd": folder, "project": project,
+        "tokens": {"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens")},
+        "seconds": round(time.time() - t0, 1),
+        "vwr": {"path": via, "session": session},
+    }, prompt=args["prompt"], response=text)
+    return text
+
+
+def _xai_api_key():
+    for name in ("XAI_API_KEY", "GROK_API_KEY"):
+        val = (os.environ.get(name) or "").strip()
+        if val:
+            return val
+    for env_path in (os.path.join(VWR_DIR, ".env"), os.path.join(HOME, ".env")):
+        try:
+            with open(env_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() in ("XAI_API_KEY", "GROK_API_KEY"):
+                        v = v.strip().strip("'\"")
+                        if v:
+                            return v
+        except Exception:
+            pass
+    if sys.platform == "darwin":
+        # TANDEM_XAI_KEYCHAIN: macOS Keychain items to try, as "service:account" separated by commas
+        for item in filter(None, (x.strip() for x in os.environ.get("TANDEM_XAI_KEYCHAIN", "").split(","))):
+            svc, _, acct = item.partition(":")
+            try:
+                r = _run(["security", "find-generic-password", "-s", svc, "-a", acct, "-w"],
+                         capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            except Exception:
+                pass
+    return ""
+
+
+def _vwr_xai_channel():
+    """True when VWR channel is running and xai is registered in providers.json."""
+    try:
+        data = json.load(open(os.path.join(VWR_DIR, ".vwr-channel", "providers.json")))
+        plist = data.get("providers") if isinstance(data, dict) else []
+        if not isinstance(plist, list) or not any(isinstance(p, dict) and p.get("id") == "xai" for p in plist):
+            return False
+    except Exception:
+        return False
+    return channel_ready()
+
+
+def ask_grok(args):
+    model = str(args.get("model") or DEFAULT_GROK_MODEL)
+    folder = workdir_for(args.get("cwd"))
+    project = vwr_project(folder)
+    t0 = time.time()
+    try:
+        check_daily_cap("grok")
+        api_key = _xai_api_key()
+        if not api_key:
+            raise RuntimeError("XAI_API_KEY is not set. Export XAI_API_KEY in your environment (or VWR .env) to use ask_grok.")
+        messages = ([{"role": "system", "content": str(args["system"])}] if args.get("system") else []) + \
+                   [{"role": "user", "content": args["prompt"]}]
+        body = {"model": model, "messages": messages, "stream": False}
+        session, via, base = None, "direct xAI API (not recorded in VWR channel)", XAI_URL
+        if _vwr_xai_channel():
+            session = "tandem-" + uuid.uuid4().hex[:8]
+            base, via = f"{VWR_CHANNEL}/s/{session}/p/xai", "vwr channel (unassigned: place it in VWR's assign inbox)"
+            if project:
+                try:
+                    http_json(f"{VWR_CHANNEL}/s/{session}/_vwr/bind", {"sessionId": session, "project": project})
+                    via = "vwr channel (bound)"
+                except Exception:
+                    pass
+        stop_check()
+        try:
+            data = http_json(base + "/v1/chat/completions", body, timeout=TIMEOUT,
+                             headers={"Authorization": f"Bearer {api_key}"})
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"xAI error {e.code}: {e.read().decode(errors='replace')[:500]}")
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"xAI did not answer ({e.reason}).")
+        if not isinstance(data, dict):
+            raise RuntimeError("xAI returned an unexpected answer shape")
+        try:
+            text = str(data["choices"][0]["message"]["content"] or "").strip()
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError("xAI returned an answer with no message in it")
+    except Exception as e:
+        failed("grok", "ask_grok", "xai-grok", args, folder, t0, e)
+        raise
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    record("grok", {
+        "tool": "ask_grok", "provider": "xai-grok", "status": "ok",
+        "purpose": args.get("_purpose") or "ask",
+        "model": data.get("model") or model, "model_requested": args.get("model"),
+        "model_source": "reported by xai",
+        "cwd": folder, "project": project,
+        "tokens": {"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens")},
+        "seconds": round(time.time() - t0, 1),
+        "vwr": {"path": via, "session": session},
+    }, prompt=args["prompt"], response=text)
+    return text
+
+
+# ───────────────────────── the extras: built only from the three calls above, so every
+# model turn inside them is recorded, filed under its project and signed the same way ─────────
+
+SEATS = {"agy": ask_agy, "claude": ask_claude, "ollama": ask_ollama, "grok": ask_grok}
+NAMES = {"agy": "Antigravity (Gemini)", "claude": "Claude Code", "ollama": "local Ollama", "grok": "Grok (xAI)"}
+if HOST not in NAMES:
+    NAMES[HOST] = HOST
+CLOUD_SEATS = ("claude", "agy", "grok")
+# the cloud agent used for review / debate / hand-off: never the caller
+OTHER = next((s for s in CLOUD_SEATS if s != HOST), "claude")
+# plan_debate revises as the caller when the caller is a seat; a terminal host revises as the next cloud seat
+REVISER = HOST if HOST in SEATS else next((s for s in CLOUD_SEATS if s != OTHER), "claude")
+
+
+def panel_members():
+    """Every seat except the caller. Grok is skipped when no xAI key is available."""
+    members = []
+    for seat in ("agy", "claude", "grok", "ollama"):
+        if seat == HOST:
+            continue
+        if seat == "grok" and not _xai_api_key():
+            continue
+        members.append(seat)
+    return members
+
+
+def _clean(args, *keys):
+    """Only the caller's own arguments; internal switches (leading underscore) can never come from outside."""
+    return {k: args[k] for k in keys if isinstance(args.get(k), (str, int, float)) and not k.startswith("_")}
+
+
+def _verdict(text):
+    for line in (text or "").split("\n"):             # only the first line that says anything counts
+        line = line.strip().strip("*`#> ").strip()
+        if line:
+            m = re.fullmatch(r"VERDICT:\s*(pass|fail)\.?", line, re.I)
+            return m.group(1).lower() if m else "fail"
+    return "fail"                                      # no clear verdict counts as fail
+
+
+REVIEW_RULES = """You are an independent reviewer. You did not write this and you have not seen the
+author's reasoning. Your job is to try to REFUTE it, not to approve it.
+
+Rules:
+- Line 1 of your answer must be exactly `VERDICT: pass` or `VERDICT: fail`.
+- Fail when you find any concrete problem, and also when you are unsure. Pass only when you tried
+  to break it and could not.
+- After the verdict list each finding, most severe first, with: where it is, a specific scenario
+  in which it goes wrong, and a suggested fix.
+- End with a short list of what you checked and could not refute.
+- You may read files in the current folder to check claims. Do not change anything."""
+
+
+def review(args):
+    reviewer = OTHER
+    prompt = (f"{REVIEW_RULES}\n\n## What was asked for\n{args['task']}\n\n"
+              + (f"## Constraints\n{args['constraints']}\n\n" if args.get("constraints") else "")
+              + f"## The work to review\n{args['artifact']}\n")
+    text = SEATS[reviewer](dict(_clean(args, "cwd", "model"), prompt=prompt, _purpose="review"))
+    if not (text or "").strip():
+        raise RuntimeError(f"{NAMES[reviewer]} returned an empty answer, so there is no verdict. Ask again or use another reviewer.")
+    return f"reviewer: {NAMES[reviewer]}\nverdict: {_verdict(text)}\n\n{text}"
+
+
+def panel(args):
+    members = panel_members()
+    results = {}
+
+    def run(seat):
+        try:
+            results[seat] = SEATS[seat](dict(_clean(args, "cwd"), prompt=args["prompt"], _purpose="panel"))
+        except Exception as e:                       # one member failing never sinks the others
+            results[seat] = f"(no answer: {e})"
+
+    threads = [threading.Thread(target=run, args=(m,)) for m in members]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    names = ", ".join(NAMES[m] for m in members) or "no other seats"
+    return "\n\n".join(f"## {NAMES[m]}\n{results.get(m, '(no answer)')}" for m in members) + \
+        f"\n\n(You are the remaining opinion. Panel members: {names}. The local model is far weaker than the cloud seats: weigh it accordingly.)"
+
+
+def plan_debate(args):
+    try:
+        rounds = max(1, min(3, int(args.get("rounds") or 2)))
+    except (TypeError, ValueError):
+        rounds = 2
+    plan, log = args["plan"], []
+    for n in range(1, rounds + 1):
+        critique = SEATS[OTHER](dict(_clean(args, "cwd"), _purpose="plan-critique", prompt=(
+            f"{REVIEW_RULES}\n\nYou are reviewing a PLAN before any work is done. Look for concrete flaws, "
+            f"missing cases, wrong order of steps, and simpler designs.\n\n## Goal\n{args['task']}\n\n## The plan\n{plan}\n")))
+        verdict = _verdict(critique)
+        log.append(f"### Round {n}: critique by {NAMES[OTHER]} (verdict: {verdict})\n{critique}")
+        if verdict == "pass" or n == rounds:
+            break
+        plan = SEATS[REVISER](dict(_clean(args, "cwd"), _purpose="plan-revise", prompt=(
+            "Revise the plan below so that it answers every point in the critique. Keep what was not "
+            "criticised. Reply with the full revised plan only, no preamble.\n\n"
+            f"## Goal\n{args['task']}\n\n## Current plan\n{plan}\n\n## Critique\n{critique}\n")))
+        log.append(f"### Round {n}: plan revised by {NAMES[REVISER]}")
+    return f"final verdict: {verdict}\nrounds used: {n}\n\n## Final plan\n{plan}\n\n## How it got there\n" + "\n\n".join(log)
+
+
+WORKTREES = os.environ.get("TANDEM_WORKTREES") or os.path.join(SCRATCH or os.path.join(HOME, ".tandem"), "tandem-worktrees")
+
+
+def _git(folder, *cmd):
+    p = _run(["git", "-C", folder] + list(cmd), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(cmd[:2])} failed: {(p.stderr or p.stdout).strip()[:300]}")
+    return p.stdout
+
+
+def delegate_edit(args):
+    """Hand a scoped coding task to the other agent. It works in its own copy of the repo (a git
+    worktree on a new tandem/ branch). Nothing is merged, committed or deleted here."""
+    folder = workdir_for(args.get("cwd"))
+    try:
+        root = _git(folder, "rev-parse", "--show-toplevel").strip()
+    except Exception:
+        raise RuntimeError(f"{folder} is not inside a git repository. delegate_edit only works in one, "
+                           "so the other agent's changes stay on a separate branch.")
+    check_daily_cap(OTHER)                         # before anything is created
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+    branch = f"tandem/{stamp}"
+    if SCRATCH and not os.path.isdir(SCRATCH):
+        raise RuntimeError(f"TANDEM_SCRATCH ({SCRATCH}) is not there. Tandem will not write worktrees anywhere else.")
+    base = WORKTREES
+    os.makedirs(base, exist_ok=True)
+    tree = os.path.join(base, f"{os.path.basename(root)}-{stamp}")
+    before, head = _git(root, "status", "--porcelain"), _git(root, "rev-parse", "HEAD").strip()
+    qr, qt = shlex.quote(root), shlex.quote(tree)
+    discard = f"git -C {qr} worktree remove -f -f {qt}; git -C {qr} worktree prune; git -C {qr} branch -D {branch}"
+    where = f"branch: {branch}\nworktree: {tree}"
+    prompt = ("You are working in a fresh copy of a repository on its own branch. Make the change described "
+              "below by editing files in the current folder only. Keep the change as small as the task allows. "
+              "Do not commit. When done, summarise what you changed and anything you could not do.\n\n"
+              f"## Task\n{args['task']}\n")
+    t0, note, agent_error = time.time(), "", None
+
+    def log(status, raw=b"", error=None):
+        record(OTHER, {"tool": "delegate_edit", "status": status, "purpose": "delegate-edit", "error": error,
+                       "provider": None, "model": None, "cwd": tree, "project": vwr_project(root),
+                       "branch": branch, "worktree": tree, "base_commit": head,
+                       "diff_sha256": hashlib.sha256(raw).hexdigest(), "seconds": round(time.time() - t0, 1),
+                       "vwr": None}, prompt=args["task"], response=note)
+
+    DIFF = ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "-U3", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", head]
+    try:
+        _git(root, "worktree", "add", "-b", branch, tree, head)
+        try:
+            note = SEATS[OTHER](dict(_clean(args, "model"), cwd=tree, prompt=prompt, _write=True,
+                                     _purpose="delegate-edit", _project_folder=root))
+        except Exception as e:
+            agent_error = str(e)
+        _git(tree, "add", "-A")
+        stat = _git(tree, "diff", "--cached", "--stat", head).strip()   # against the starting commit, so a commit by the agent still shows
+        d = _run(["git", "-C", tree] + DIFF, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        if d.returncode != 0:
+            raise RuntimeError("git diff failed: " + d.stderr.decode("utf-8", "replace").strip()[:300])
+        raw = d.stdout
+        changed = _run(["git", "-C", tree, "diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", head],
+                                 capture_output=True, stdin=subprocess.DEVNULL, timeout=120).returncode != 0
+        moved = _git(root, "status", "--porcelain") != before or _git(root, "rev-parse", "HEAD").strip() != head
+    except Exception as e:
+        log("failed", error=str(e)[:300])
+        raise RuntimeError(f"{e}\nA copy may have been left in place:\n{where}\nRemove it with:  {discard}")
+    status = ("partial" if changed else "failed") if agent_error else ("ok" if changed else "no-changes")
+    log(status, raw, agent_error and agent_error[:300])
+    if status == "failed":
+        raise RuntimeError(f"{NAMES[OTHER]} stopped with an error and changed nothing: {agent_error}\n"
+                           f"{where}\nRemove the empty copy with:  {discard}")
+    diff = raw.decode("utf-8", "replace")
+    shown = diff if len(diff) <= 20000 else diff[:20000] + "\n[diff cut at 20,000 characters; read the rest in the worktree]"
+    return (f"status: {status}\nedited by: {NAMES[OTHER]}\n{where}\n"
+            + (f"WARNING: the agent stopped with an error after changing files, so this edit may be incomplete: {agent_error}\n" if agent_error else "")
+            + ("WARNING: your own working folder changed while the agent ran. If that was not you, check it: git status\n" if moved else "")
+            + ("note: your working folder had uncommitted changes; the copy started from the last commit, without them.\n" if before.strip() else "")
+            + f"\n## Agent's summary\n{note or '(none given)'}\n\n## Files changed\n{stat or '(no changes were made)'}\n\n"
+            f"## Diff against the starting commit {head[:10]}\n{shown}\n\n"
+            "Nothing was committed or merged. Review the diff and run the tests in the worktree. Then either\n"
+            f"  take it:     git -C {qt} {' '.join(DIFF)} | git -C {qr} apply\n"
+            f"  discard it:  {discard}\n"
+            "(Discard also after taking it, to clean up.)")
+
+
+# ── local search: embeddings made by Ollama on this machine, nothing leaves it ──
+EMBED_MODEL = os.environ.get("TANDEM_EMBED_MODEL", "nomic-embed-text")
+CACHE_DB = os.path.join(HERE, "cache", "embeddings.sqlite")
+SKIP_DIRS = {".git", "node_modules", "dist", "build", ".next", ".venv", "venv", "__pycache__", "Pods",
+             "DerivedData", ".vwr-channel", "ledger", "backups", "certs", ".turbo", ".cache", "coverage", "vendor"}
+TEXT_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".swift", ".go", ".rs", ".rb", ".java", ".kt",
+            ".c", ".h", ".cpp", ".cs", ".php", ".sh", ".zsh", ".sql", ".md", ".txt", ".json", ".yml", ".yaml",
+            ".toml", ".html", ".css", ".scss", ".vue", ".svelte", ".prisma", ".graphql"}
+SECRET_NAME = re.compile(
+    r"(^\.env|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$|\.keystore$|^id_[a-z0-9]+$|credential|secret|passw|private[-_.]?key"
+    r"|api[-_.]?keys?|service[-_.]?account|(^|[._-])tokens?\.(json|txt|ya?ml)$|^\.npmrc$|^\.netrc$|^auth\.json$"
+    r"|\.vwr-identity|\.vwr-project-keys|oauth)", re.I)
+
+
+def _files(root):
+    """Plain text files really inside root: no symlinks, no hidden folders, nothing with a secret-looking
+    name anywhere on its path."""
+    out = []
+    for d, dirs, names in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".") and not SECRET_NAME.search(x)
+                   and not os.path.islink(os.path.join(d, x))]
+        for n in names:
+            if os.path.splitext(n)[1].lower() not in TEXT_EXT or SECRET_NAME.search(n):
+                continue
+            f = os.path.join(d, n)
+            try:
+                st = os.lstat(f)
+            except OSError:
+                continue
+            if not statmod.S_ISREG(st.st_mode) or st.st_size > 200_000:
+                continue
+            out.append(f)
+            if len(out) >= 1500:
+                return out, True
+    return out, False
+
+
+def _chunks(path):
+    try:
+        lines = open(path, encoding="utf-8", errors="ignore").read().split("\n")
+    except OSError:
+        return
+    start, buf, size = 1, [], 0
+    for i, line in enumerate(lines, 1):
+        buf.append(line); size += len(line) + 1
+        if size >= 1400 or len(buf) >= 60:
+            if "".join(buf).strip():
+                yield start, "\n".join(buf)
+            start, buf, size = i + 1, [], 0
+    if "".join(buf).strip():
+        yield start, "\n".join(buf)
+
+
+def _embed(texts):
+    data = http_json(OLLAMA_URL + "/api/embed", {"model": EMBED_MODEL, "input": texts, "keep_alive": "2m"}, timeout=120)
+    out = []
+    for v in data.get("embeddings") or []:
+        norm = sum(x * x for x in v) ** 0.5 or 1.0
+        out.append(array.array("f", [x / norm for x in v]))
+    if len(out) != len(texts):
+        raise RuntimeError("Ollama returned a different number of embeddings than asked for")
+    return out
+
+
+def _local_search(args):
+    root = os.path.realpath(workdir_for(args.get("path") or args.get("cwd")))
+    for part in root.split(os.sep):
+        if part and SECRET_NAME.search(part):
+            raise RuntimeError(f"local_search does not read folders that look like they hold secrets ({part!r} in the path)")
+    try:
+        k = max(1, min(20, int(args.get("k") or 8)))
+    except (TypeError, ValueError):
+        k = 8
+    try:
+        info = ollama_installed(EMBED_MODEL) or ollama_installed(EMBED_MODEL + ":latest")
+    except Exception as e:
+        raise RuntimeError(f"Ollama did not answer ({e}). Is the Ollama app open?")
+    if info is None:
+        raise RuntimeError(f"the embedding model {EMBED_MODEL} is not installed in Ollama. Tandem will not download models.")
+    if info.get("remote_host") or info.get("remote_model"):
+        raise RuntimeError(f"{EMBED_MODEL} is a cloud model; local_search is local only")
+    os.makedirs(os.path.dirname(CACHE_DB), exist_ok=True)
+    db = sqlite3.connect(CACHE_DB, timeout=30)
+    db.execute("CREATE TABLE IF NOT EXISTS c (path TEXT, mtime REAL, line INTEGER, text TEXT, vec BLOB, model TEXT)")
+    db.execute("CREATE INDEX IF NOT EXISTS c_path ON c(path)")
+    files, capped = _files(root)
+    t0, added, pending_files = time.time(), 0, 0
+    for f in files:
+        try:
+            mtime = os.path.getmtime(f)
+        except OSError:
+            continue
+        have = db.execute("SELECT mtime FROM c WHERE path=? AND model=? LIMIT 1", (f, EMBED_MODEL)).fetchone()
+        if have and abs(have[0] - mtime) < 1e-6:
+            continue
+        if time.time() - t0 > 150:                    # keep one call short; the cache carries on next time
+            pending_files += 1
+            continue
+        stop_check()
+        parts, rows = list(_chunks(f)), []
+        for i in range(0, len(parts), 16):            # embed first: no database lock is held meanwhile
+            batch = parts[i:i + 16]
+            vecs = _embed(["search_document: " + t for _, t in batch])
+            rows += [(f, mtime, ln, t, v.tobytes(), EMBED_MODEL) for (ln, t), v in zip(batch, vecs)]
+        db.execute("DELETE FROM c WHERE path=?", (f,))
+        db.executemany("INSERT INTO c VALUES (?,?,?,?,?,?)", rows or [(f, mtime, 0, "", b"", EMBED_MODEL)])
+        db.commit()
+        added += len(rows)
+    q = _embed(["search_query: " + args["query"]])[0]
+    wanted, scored = set(files), []
+    for path, line, text, blob in db.execute(
+            "SELECT path, line, text, vec FROM c WHERE model=? AND length(vec) > 0", (EMBED_MODEL,)):
+        if path not in wanted:
+            continue
+        v = array.array("f"); v.frombytes(blob)
+        if len(v) == len(q):
+            scored.append((sum(a * b for a, b in zip(q, v)), path, line, text))
+    db.close()
+    scored.sort(key=lambda x: -x[0])
+    record("ollama", {"tool": "local_search", "provider": "ollama-local", "status": "ok", "purpose": "local-search",
+                      "model": EMBED_MODEL, "model_source": "requested", "installed_tag_digest_sha256": info.get("digest"),
+                      "cwd": root, "project": vwr_project(root), "files_seen": len(files), "chunks_added": added,
+                      "seconds": round(time.time() - t0, 1),
+                      "vwr": {"path": "not a model turn; not recorded by VWR", "session": None}},
+           prompt=args["query"], response="\n".join(f"{p}:{l}" for _, p, l, _ in scored[:k]))
+    head = f"searched {len(files)} files under {root}" + (" (stopped at 1,500 files)" if capped else "")
+    if pending_files:
+        head += f"; {pending_files} files not indexed yet, run the same search again to continue"
+    if not scored:
+        return head + "\nno matches"
+    return head + "\n\n" + "\n\n".join(
+        f"[{score:.2f}] {os.path.relpath(p, root)}:{l}\n{t.strip()[:400]}" for score, p, l, t in scored[:k])
+
+
+def local_search(args):
+    try:
+        return _local_search(args)
+    except Exception as e:                           # a search that failed is written down too
+        record("ollama", {"tool": "local_search", "provider": "ollama-local", "status": "failed", "error": str(e)[:300],
+                          "purpose": "local-search", "model": EMBED_MODEL, "cwd": args.get("path") or args.get("cwd"),
+                          "project": None, "vwr": None}, prompt=args.get("query"))
+        raise
+
+PROMPT = {"type": "string", "description": "The full question or task. The other agent sees none of this conversation, so include all the context it needs."}
+CWD = {"type": "string", "description": "Absolute path of the project folder this work belongs to. Always pass it: the other agent reads files from here, and it is how the call is filed under the right project in the user's work record (VWR)."}
+
+ALL_TOOLS = {
+    "ask_agy": (ask_agy, {
+        "name": "ask_agy",
+        "description": "Ask Antigravity (Google Gemini agent) for a second opinion, review, research or an alternative approach. It runs read-only: it can read files in cwd and answer, but changes nothing. Takes seconds to minutes.",
+        "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
+            "prompt": PROMPT, "cwd": CWD,
+            "model": {"type": "string", "description": "Optional agy model id. Default gemini-4-hydrogen-medium (cheaper, makes the weekly allowance last). Use gemini-helium-high only for hard problems."},
+        }},
+    }),
+    "ask_claude": (ask_claude, {
+        "name": "ask_claude",
+        "description": "Ask Claude Code (Anthropic agent) for a second opinion, review, research or an alternative approach. It runs read-only: it can read files in cwd and answer, but changes nothing. Takes seconds to minutes.",
+        "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
+            "prompt": PROMPT, "cwd": CWD,
+            "model": {"type": "string", "description": "Optional Claude model alias, e.g. sonnet or opus."},
+        }},
+    }),
+    "ask_ollama": (ask_ollama, {
+        "name": "ask_ollama",
+        "description": "Ask the small local Ollama model on this machine. Free, private and offline, but much weaker than the cloud agents: use it for quick drafts, rewording, summaries, classification or anything that must not leave the machine. It cannot read files; put the text in the prompt. Local models only: a cloud-hosted Ollama model is refused.",
+        "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
+            "prompt": PROMPT, "cwd": CWD,
+            "system": {"type": "string", "description": "Optional system instruction."},
+            "model": {"type": "string", "description": f"Optional Ollama model name. Default {DEFAULT_OLLAMA_MODEL}."},
+        }},
+    }),
+    "ask_grok": (ask_grok, {
+        "name": "ask_grok",
+        "description": f"Ask Grok (xAI, default {DEFAULT_GROK_MODEL}) for a second opinion, review, or plain-spoken public/press copy. Uses XAI_API_KEY; cannot read files directly, so include relevant context in the prompt.",
+        "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
+            "prompt": PROMPT, "cwd": CWD,
+            "system": {"type": "string", "description": "Optional system instruction."},
+            "model": {"type": "string", "description": f"Optional Grok model name. Default {DEFAULT_GROK_MODEL}."},
+        }},
+    }),
+    "review": (review, {
+        "name": "review",
+        "description": f"Cold adversarial review by the other agent ({NAMES[OTHER]}): it tries to refute the work and answers VERDICT: pass or fail with concrete findings. Pass ONLY the original ask, any constraints and the finished work or diff; never your own reasoning. Treat a fail with a concrete scenario as a real blocker.",
+        "inputSchema": {"type": "object", "required": ["task", "artifact"], "properties": {
+            "task": {"type": "string", "description": "What was asked for, in the requester's terms."},
+            "artifact": {"type": "string", "description": "The finished work to review: a diff, a document, or a description plus file paths the reviewer can read in cwd."},
+            "constraints": {"type": "string", "description": "Optional rules the work must obey."},
+            "cwd": CWD,
+        }},
+    }),
+    "panel": (panel, {
+        "name": "panel",
+        "description": "Second opinions in parallel: the same question goes to every other tandem seat at once (the other cloud agents and local Ollama), and the answers come back side by side. You are the remaining opinion. Use for big decisions, plans for multi-file or risky work, anything stuck after one real attempt, and security or data-loss questions; skip small edits, lookups and follow-ups.",
+        "inputSchema": {"type": "object", "required": ["prompt"], "properties": {"prompt": PROMPT, "cwd": CWD}},
+    }),
+    "plan_debate": (plan_debate, {
+        "name": "plan_debate",
+        "description": f"Stress-test a plan before any work is done. {NAMES[OTHER]} critiques it, a fresh {NAMES[REVISER]} revises it, and that repeats until the critic passes it or the rounds run out. Returns the final plan and each critique. Costs up to 2 cloud calls per round.",
+        "inputSchema": {"type": "object", "required": ["task", "plan"], "properties": {
+            "task": {"type": "string", "description": "The goal the plan is for."},
+            "plan": {"type": "string", "description": "The plan to test, in full."},
+            "rounds": {"type": "integer", "description": "1 to 3 critique rounds. Default 2."},
+            "cwd": CWD,
+        }},
+    }),
+    "delegate_edit": (delegate_edit, {
+        "name": "delegate_edit",
+        "description": f"Hand a small, well-scoped coding task to {NAMES[OTHER]}. It edits a separate copy of the repository (a git worktree on a new tandem/ branch), never your working folder. You get back the branch, the worktree path and the diff. Nothing is committed, merged or deleted: review the diff and merge it yourself. cwd must be inside a git repository.",
+        "inputSchema": {"type": "object", "required": ["task", "cwd"], "properties": {
+            "task": {"type": "string", "description": "Exactly what to change, with file names and the expected result. The other agent sees none of this conversation."},
+            "cwd": CWD,
+        }},
+    }),
+    "local_search": (local_search, {
+        "name": "local_search",
+        "description": "Search a project's files by meaning, on this machine, at no cost (Ollama embeddings; nothing leaves the machine). Returns the best matching passages with file and line. Use before reading large folders. The first search of a big folder builds an index and may ask you to run it again to finish.",
+        "inputSchema": {"type": "object", "required": ["query"], "properties": {
+            "query": {"type": "string", "description": "What you are looking for, in plain words."},
+            "path": {"type": "string", "description": "Absolute path of the folder to search. Defaults to the project folder."},
+            "k": {"type": "integer", "description": "How many passages to return, 1 to 20. Default 8."},
+        }},
+    }),
+}
+SELF_TOOL = {"claude": "ask_claude", "agy": "ask_agy", "grok": "ask_grok"}.get(HOST)
+TOOLS = {k: v for k, v in ALL_TOOLS.items() if k != SELF_TOOL}
+LOCAL_ONLY = {"ask_ollama", "local_search"}          # the only tools an agent called through tandem may use
+
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def handle(msg):
+    method, mid = msg.get("method"), msg.get("id")
+    if mid is None:
+        return  # notification
+    if method == "initialize":
+        ip = msg.get("params")
+        version = (ip.get("protocolVersion") if isinstance(ip, dict) else None) or "2024-11-05"
+        result = {
+            "protocolVersion": version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "tandem", "version": "1.2.0"},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [spec for _, spec in TOOLS.values()]}
+    elif method == "tools/call":
+        params = msg.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("arguments") or {}, dict):
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "invalid params"}})
+            return
+        name, args = params.get("name"), params.get("arguments") or {}
+        try:
+            if name not in TOOLS:
+                raise RuntimeError(f"unknown tool {name}")
+            if NESTED and name not in LOCAL_ONLY:
+                raise RuntimeError("This agent was itself called through tandem, so it may not call another agent. Answer directly.")
+            for key in TOOLS[name][1]["inputSchema"].get("required", []):
+                if not isinstance(args.get(key), str) or not args[key].strip():
+                    raise RuntimeError(f"{key} is required")
+            args = {k: v for k, v in args.items() if not str(k).startswith("_")}   # internal switches are never taken from a caller
+            for key in ("cwd", "path"):
+                if key in args and args[key] is not None and (not isinstance(args[key], str) or not args[key].strip()):
+                    raise RuntimeError(f"{key} must be the absolute path of a folder, as text")
+            args = attach_brief(name, args)
+            ledger_ready()
+            seen = len(LEDGER_ERRORS)
+            text = TOOLS[name][0](args) or "(empty answer)"
+            if len(LEDGER_ERRORS) > seen:
+                text += ("\n\nWARNING: part of this call could not be written to the signed ledger ("
+                         + LEDGER_ERRORS[-1][:200] + "). Tell the user.")
+            if len(text) > MAX_OUT:
+                text = text[:MAX_OUT] + "\n[answer cut at 60,000 characters]"
+            result = {"content": [{"type": "text", "text": text}]}
+        except Exception as e:  # reported to the calling agent, never crashes the server
+            warn = ("\nWARNING: this could not be written to the signed ledger (" + LEDGER_ERRORS[-1][:200] + "). Tell the user."
+                    if len(LEDGER_ERRORS) > MARK[0] else "")
+            result = {"content": [{"type": "text", "text": f"{name} failed: {e}{warn}"}], "isError": True}
+    else:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})
+        return
+    send({"jsonrpc": "2.0", "id": mid, "result": result})
+
+
+MARK = [0]
+
+
+def _brief_folder(args):
+    """Folder whose project brief belongs on this call. Prefer the call's cwd, then path."""
+    for key in ("cwd", "path"):
+        value = args.get(key)
+        if isinstance(value, str) and os.path.isabs(value) and os.path.isdir(value):
+            return os.path.abspath(value)
+    if args.get("cwd") or args.get("path"):
+        return None
+    return START_CWD if os.path.isdir(START_CWD) else HOME
+
+
+def attach_brief(name, args):
+    """Prepend the current project brief to the text the other seat will see.
+    local_search is left alone: a brief would pollute the meaning search.
+    Files are re-read here, so a now-file edit shows up on the next call."""
+    if name == "local_search":
+        return args
+    folder = _brief_folder(args)
+    if folder is None:
+        return args
+    slug = vwr_project(folder)
+    brief = project_brief.render(folder, slug, host=HOST, vwr_dir=VWR_DIR)
+    out = dict(args)
+    for key in ("prompt", "task"):
+        value = out.get(key)
+        if isinstance(value, str) and value.strip() and not project_brief.already_briefed(value):
+            out[key] = brief + "\n" + value
+            break
+    return out
+
+
+def print_brief(folder=None):
+    folder = folder or (START_CWD if os.path.isdir(START_CWD) else HOME)
+    if not os.path.isdir(folder):
+        sys.stderr.write(f"folder not found: {folder}\n")
+        return 1
+    slug = vwr_project(folder)
+    sys.stdout.write(project_brief.render(folder, slug, host=HOST, vwr_dir=VWR_DIR))
+    return 0
+
+
+def main():
+    if "--verify" in sys.argv:
+        sys.exit(verify_ledger())
+    if "--brief" in sys.argv:
+        idx = sys.argv.index("--brief")
+        folder = sys.argv[idx + 1] if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-") else None
+        sys.exit(print_brief(folder))
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, on_stop)
+    serve()
+
+
+def serve():
+    for raw in sys.stdin.buffer:
+        if STOPPING:
+            return
+        line = raw.decode("utf-8", "replace").strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(msg, dict):
+            MARK[0] = len(LEDGER_ERRORS)
+            BUSY[0] = True
+            try:
+                handle(msg)
+            except Exception as e:                   # one bad request never takes the server down
+                sys.stderr.write(f"tandem: request dropped: {e}\n")
+            finally:
+                BUSY[0] = False
+            if STOPPING:
+                return
+
+
+if __name__ == "__main__":
+    main()

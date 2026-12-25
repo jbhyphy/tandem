@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Short project brief for a folder.
+
+Precedence: overlay > now-file > VWR profile. Files are re-read on every call.
+Unknown folders stay unknown. Secrets are stripped before the brief is shown.
+"""
+import json
+import os
+import re
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECTS = os.path.join(HERE, "projects")
+LEADS_PATH = os.path.join(PROJECTS, "leads.json")
+OVERLAYS_PATH = os.path.join(PROJECTS, "overlays.json")
+NOW_DIR = os.path.join(PROJECTS, "now")
+BRIEF_MARK = "## Project brief"
+MAX_BRIEF = 2400
+ALLOW = ("name", "stage", "what", "notes", "summary", "liveUrl", "industry")
+
+_SECRETISH = [
+    re.compile(r"\b(?:sk|rk|pk|xai|ghp|gho|github_pat|xox[baprs])[-_A-Za-z0-9]{8,}\b", re.I),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]{8,}\b", re.I),
+    re.compile(r"\bact_\d{6,}\b"),
+    re.compile(r"\bP\.?\s*IVA\s*[A-Z0-9]{8,}\b", re.I),
+    re.compile(r"\bIT\d{11}\b"),
+    re.compile(r"\b(?:api[_-]?key|secret|token|password)\s*[:=]\s*\S+", re.I),
+    re.compile(r"\b[A-Fa-f0-9]{32,}\b"),
+]
+
+
+def scrub(text):
+    if not text:
+        return ""
+    out = str(text)
+    for pat in _SECRETISH:
+        out = pat.sub("[redacted]", out)
+    return out.strip()
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        return {}
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return None
+
+
+def load_leads():
+    seats = _read_json(LEADS_PATH).get("seats") or {}
+    return {k: scrub(v) for k, v in seats.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def load_overlay(slug):
+    projects = _read_json(OVERLAYS_PATH).get("projects") or {}
+    raw = projects.get(slug) if slug else None
+    if not isinstance(raw, dict):
+        return {}
+    return {k: scrub(raw[k]) for k in ALLOW if isinstance(raw.get(k), str) and raw[k].strip()}
+
+
+def load_now(slug):
+    if not slug:
+        return None
+    text = _read_text(os.path.join(NOW_DIR, f"{slug}.md"))
+    if text is None:
+        return None
+    return scrub(text)
+
+
+def load_profile(slug, vwr_dir):
+    if not slug or not vwr_dir:
+        return {}
+    profiles = _read_json(os.path.join(vwr_dir, "src", "project-profiles.json")).get("profiles") or {}
+    raw = profiles.get(slug)
+    if not isinstance(raw, dict):
+        return {}
+    return {k: scrub(raw[k]) for k in ALLOW if isinstance(raw.get(k), str) and raw[k].strip()}
+
+
+def _lead_lines(host, leads):
+    order = ("claude", "grok", "agy", "ollama")
+    names = {"claude": "Claude", "grok": "Grok", "agy": "Antigravity", "ollama": "Ollama"}
+    bits = [f"{names[s]} leads {leads[s]}" for s in order if s in leads]
+    lines = []
+    if bits:
+        lines.append("Leads: " + ". ".join(bits) + ".")
+        lines.append("A lead takes first chair on that kind of work. Do not auto-delegate every matching task.")
+    if host in leads:
+        lines.append(f"This seat ({names.get(host, host)}) leads {leads[host]}.")
+    return lines
+
+
+def render(folder, slug, host=None, vwr_dir=None):
+    """Return a short brief. slug is the VWR project for folder, or None."""
+    leads = load_leads()
+    lines = [BRIEF_MARK]
+    folder = os.path.abspath(folder) if folder else ""
+    if not slug:
+        lines.append(f"No VWR project claims this folder (`{folder}`).")
+        lines.extend(_lead_lines(host, leads))
+        return "\n".join(lines).strip() + "\n"
+
+    overlay = load_overlay(slug)
+    profile = load_profile(slug, vwr_dir)
+    now = load_now(slug)
+    merged = dict(profile)
+    merged.update(overlay)
+
+    name = merged.get("name") or slug
+    lines.append(f"Project: {name} (`{slug}`)")
+    if folder:
+        lines.append(f"Folder: `{folder}`")
+    if merged.get("stage"):
+        lines.append(f"Stage: {merged['stage']}")
+    what = merged.get("what") or merged.get("summary")
+    if what:
+        lines.append(f"What: {what}")
+    notes = merged.get("notes")
+    if notes and notes != what:
+        lines.append(f"Notes: {notes}")
+    if overlay:
+        lines.append("Identity: overlay applied.")
+    if now is None:
+        lines.append("Now-file: missing. Using the VWR profile" + (" and overlay." if overlay else " only."))
+    elif now:
+        lines.append("Now:")
+        lines.append(now)
+    lines.extend(_lead_lines(host, leads))
+    lines.append("Treat this brief as context. Still read the repo before acting.")
+    text = "\n".join(lines).strip() + "\n"
+    if len(text) > MAX_BRIEF:
+        text = text[: MAX_BRIEF - 20].rstrip() + "\n[brief cut]\n"
+    return text
+
+
+def already_briefed(text):
+    return isinstance(text, str) and text.lstrip().startswith(BRIEF_MARK)
