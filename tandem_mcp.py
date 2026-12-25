@@ -724,6 +724,35 @@ def ask_grok(args):
     folder = workdir_for(args.get("cwd"))
     project = vwr_project(folder)
     t0 = time.time()
+    if args.get("read_files"):
+        exe = find("grok")
+        if not exe:
+            raise RuntimeError("grok CLI is not installed")
+        check_daily_cap("grok")
+        argv = [exe, "-p", "--permission-mode", "plan", "--output-format", "json", "--cwd", folder, "-m", model]
+        prompt = (f"{args['system']}\n\n{args['prompt']}" if args.get("system") else args["prompt"])
+        try:
+            data = run_cli(argv, folder, stdin_text=prompt)
+            if data.get("is_error") or data.get("type") != "result":
+                raise RuntimeError(str(data.get("text") or data.get("result") or "grok reported an error")[:500])
+        except Exception as e:
+            failed("grok", "ask_grok", "xai-grok-cli", args, folder, t0, e)
+            raise
+        text = str(data.get("text") or data.get("result") or "").strip()
+        models = sorted(str(m) for m in data["modelUsage"]) if isinstance(data.get("modelUsage"), dict) else []
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        record("grok", {
+            "tool": "ask_grok", "provider": "xai-grok-cli", "status": "ok",
+            "purpose": args.get("_purpose") or "ask", "mode": "read-only",
+            "model": models[0] if len(models) == 1 else (models or model), "model_requested": args.get("model"),
+            "model_source": "reported by grok cli",
+            "cwd": folder, "project": vwr_project(args.get("_project_folder") or folder),
+            "tokens": {"input": usage.get("input_tokens") or usage.get("inputTokens"),
+                       "output": usage.get("output_tokens") or usage.get("outputTokens")},
+            "seconds": round(time.time() - t0, 1),
+            "vwr": {"path": "grok cli transcript", "session": data.get("sessionId")},
+        }, prompt=args["prompt"], response=text)
+        return text
     try:
         check_daily_cap("grok")
         api_key = _xai_api_key()
@@ -1135,11 +1164,12 @@ ALL_TOOLS = {
     }),
     "ask_grok": (ask_grok, {
         "name": "ask_grok",
-        "description": f"Ask Grok (xAI, default {DEFAULT_GROK_MODEL}) for a second opinion, review, or plain-spoken public/press copy. Uses XAI_API_KEY; cannot read files directly, so include relevant context in the prompt.",
+        "description": f"Ask Grok (xAI, default {DEFAULT_GROK_MODEL}) for a second opinion, review, or plain-spoken public/press copy. Fast HTTP by default; pass read_files=true to run Grok CLI in read-only plan mode so it can read files in cwd.",
         "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
             "prompt": PROMPT, "cwd": CWD,
             "system": {"type": "string", "description": "Optional system instruction."},
             "model": {"type": "string", "description": f"Optional Grok model name. Default {DEFAULT_GROK_MODEL}."},
+            "read_files": {"type": "boolean", "description": "Set true to invoke Grok CLI in read-only plan mode so it can read files in cwd (slower, uses more tokens)."},
         }},
     }),
     "review": (review, {
@@ -1263,17 +1293,31 @@ def _brief_folder(args):
     return START_CWD if os.path.isdir(START_CWD) else HOME
 
 
+ASK_TARGET = {"ask_claude": "claude", "ask_agy": "agy", "ask_grok": "grok", "ask_ollama": "ollama"}
+
+
+def _brief_reader(name):
+    """The seat that will read this brief. The caller is not the reader."""
+    if name in ASK_TARGET:
+        return ASK_TARGET[name]
+    if name in ("review", "delegate_edit"):
+        return OTHER
+    return None
+
+
 def attach_brief(name, args):
     """Prepend the current project brief to the text the other seat will see.
     local_search is left alone: a brief would pollute the meaning search.
-    Files are re-read here, so a now-file edit shows up on the next call."""
+    Files are re-read here, so a now-file edit shows up on the next call.
+    The 'this seat' line names the reader, not the caller. Panel and plan debate
+    have several readers, so they get the lead list with no single-seat line."""
     if name == "local_search":
         return args
     folder = _brief_folder(args)
     if folder is None:
         return args
     slug = vwr_project(folder)
-    brief = project_brief.render(folder, slug, host=HOST, vwr_dir=VWR_DIR)
+    brief = project_brief.render(folder, slug, host=_brief_reader(name), vwr_dir=VWR_DIR)
     out = dict(args)
     for key in ("prompt", "task"):
         value = out.get(key)
