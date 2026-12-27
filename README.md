@@ -68,7 +68,7 @@ enabled = true
 tool_timeout_sec = 3600
 ```
 
-`plan_debate` can run for several seat calls in a row. Each call can wait 300 seconds (a Grok call over HTTP up to 600), then up to 10 more while the process is stopped, and Antigravity may spend 20 seconds checking its allowance and then retry an empty answer once. Three rounds on a Claude host can therefore run past 2600 seconds. Give each client 3600 seconds, or the matching millisecond value, so a debate is not cut off while those calls are still running. Antigravity's default tool timeout is 180 seconds, so set `timeoutSeconds` on its tandem entry. Claude Code's default tool timeout is long, but a stdio call with no progress stops after 30 minutes unless that server sets a longer `timeout` in milliseconds.
+`plan_debate` can run for several seat calls in a row. Each call can wait 300 seconds (a Grok call over HTTP up to 900), then up to 10 more while the process is stopped, and Antigravity may spend 20 seconds checking its allowance and then retry an empty answer once. Three rounds on a Claude host can therefore run past 2600 seconds. Give each client 3600 seconds, or the matching millisecond value, so a debate is not cut off while those calls are still running. Antigravity's default tool timeout is 180 seconds, so set `timeoutSeconds` on its tandem entry. Claude Code's default tool timeout is long, but a stdio call with no progress stops after 30 minutes unless that server sets a longer `timeout` in milliseconds.
 
 **Codex**
 
@@ -141,7 +141,15 @@ The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCH
 
 ## Grok and long answers
 
-Changed 2026-12-27. `grok-4.7` can think for four to five minutes before it writes a word. `ask_grok` used to wait once, for `TANDEM_TIMEOUT` seconds, and recorded those answers as `timed out`. It now streams the answer over HTTP and uses two limits of its own: `TANDEM_GROK_TIMEOUT` for the whole answer and `TANDEM_GROK_IDLE` for a line that has gone quiet. Slow thinking is waited for; a hung connection still fails fast. `read_files=true` runs the Grok CLI and still uses `TANDEM_TIMEOUT`. A panel now waits up to `TANDEM_GROK_TIMEOUT` for the Grok seat.
+Changed 2026-12-27. `grok-4.7` can think for four to five minutes before it writes a word. `ask_grok` used to wait once, for `TANDEM_TIMEOUT` seconds, and recorded those answers as `timed out`. Over HTTP it now streams the answer and works through these steps so that a reply comes back:
+
+1. **Full thinking first.** Grok gets `TANDEM_GROK_THINK` seconds (360) to start writing.
+2. **Lighter thinking if that is not enough.** The question is asked again with `reasoning_effort=low`, which answers in a fraction of the time. The answer ends with a note saying so. A model that rejects that setting is asked once more without it.
+3. **Retries.** A dropped line, a busy server (429 or 5xx), an empty answer, or `TANDEM_GROK_IDLE` seconds (120) of silence is tried again, up to `TANDEM_GROK_RETRIES` more times (2) in a row.
+4. **Partial answers are kept.** If the line drops or time runs out while Grok is writing, what arrived is returned with a note that it is incomplete.
+5. **One overall limit.** All of it stays inside `TANDEM_GROK_TIMEOUT` seconds (900). A panel can therefore wait that long for the Grok seat.
+
+A request xAI refuses, such as a bad key or an unknown model, fails at once. The ledger line for each answer records `attempts`, `reasoning_effort` and `cut`. `read_files=true` runs the Grok CLI instead and still uses `TANDEM_TIMEOUT`.
 
 ## Settings
 
@@ -151,8 +159,10 @@ Set these in the environment, or in a `tandem.local.json` file beside the script
 |---|---|---|
 | `TANDEM_DAILY_CALLS` | `40` | Calls allowed per cloud seat per day |
 | `TANDEM_TIMEOUT` | `300` | Seconds to wait for one agent |
-| `TANDEM_GROK_TIMEOUT` | `600` | Most seconds one `ask_grok` answer over HTTP may take in all |
-| `TANDEM_GROK_IDLE` | `120` | Seconds xAI may send nothing before `ask_grok` is stopped as hung |
+| `TANDEM_GROK_TIMEOUT` | `900` | Most seconds one `ask_grok` call over HTTP may take in all, every attempt included |
+| `TANDEM_GROK_THINK` | `360` | Seconds of full thinking with no answer text before Grok is asked again with lighter thinking |
+| `TANDEM_GROK_IDLE` | `120` | Seconds xAI may send nothing before an attempt is stopped as hung |
+| `TANDEM_GROK_RETRIES` | `2` | Extra attempts after a dropped line, a hung attempt or a busy server |
 | `TANDEM_OLLAMA_MODEL` | `qwen2.5:0.5b` | Local model for `ask_ollama` |
 | `TANDEM_EMBED_MODEL` | `nomic-embed-text` | Local model for `local_search` |
 | `TANDEM_GROK_MODEL` | `grok-4.7` | Model for `ask_grok` |

@@ -270,3 +270,224 @@ def test_grok_stream_error_event_is_a_failure(monkeypatch):
             t.xai_chat(base, {"model": "grok-test", "messages": []}, "k", total=30, idle=1)
     finally:
         srv.shutdown()
+
+
+# ───────── Grok: retries, lighter-thinking fallback, partial answers ─────────
+
+def _fake_xai_seq(replies):
+    """A stand-in for xAI that gives a different reply to each request in turn.
+    Each reply is (status, script); script is a list of (seconds to wait, bytes to send)."""
+    import http.server
+    import threading
+    import time
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.server.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            reply = replies[min(len(self.server.bodies), len(replies)) - 1]
+            status, script = reply[0], reply[1]
+            ctype = reply[2] if len(reply) > 2 else ("text/event-stream" if status == 200 else "application/json")
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.end_headers()
+            try:
+                for wait, chunk in script:
+                    time.sleep(wait)
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.bodies = []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def _answer(text="fine"):
+    return [(0.0, _sse({"model": "grok-test", "choices": [{"delta": {"content": text}}]})),
+            (0.0, _sse({"model": "grok-test", "choices": [{"delta": {}, "finish_reason": "stop"}]})),
+            (0.0, b"data: [DONE]\n\n")]
+
+
+_ASK = {"model": "grok-test", "messages": []}
+_NO_SLEEP = lambda s: None  # noqa: E731
+
+
+def test_grok_falls_back_to_lighter_thinking(monkeypatch):
+    # full thinking runs past the thinking limit, so the question is asked again with low effort
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(200, [(0.25, _thinking())] * 40), (200, _answer("light answer"))])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=1, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "light answer"
+    assert data["effort"] == "low" and data["attempts"] == 2
+    assert "reasoning_effort" not in srv.bodies[0]
+    assert srv.bodies[1]["reasoning_effort"] == "low"
+
+
+def test_grok_retries_a_busy_server(monkeypatch):
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(503, [(0.0, b'{"error":"overloaded"}')]), (200, _answer())])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=10, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "fine"
+    assert data["attempts"] == 2 and data["effort"] is None
+
+
+def test_grok_retries_a_dropped_stream(monkeypatch):
+    # the line closes while Grok is still thinking: nothing was written, so ask again
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(200, [(0.0, _thinking())]), (200, _answer())])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=10, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "fine" and data["attempts"] == 2
+
+
+def test_grok_does_not_retry_a_refused_request(monkeypatch):
+    import pytest
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(401, [(0.0, b'{"error":"bad key"}')]), (200, _answer())])
+    try:
+        with pytest.raises(RuntimeError, match="xAI error 401"):
+            t.grok_answer(base, _ASK, "k", total=30, idle=2, think=10, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert len(srv.bodies) == 1
+
+
+def test_grok_gives_up_after_its_retries(monkeypatch):
+    import pytest
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(503, [(0.0, b'{"error":"overloaded"}')])])
+    try:
+        with pytest.raises(RuntimeError, match="3 times in a row"):
+            t.grok_answer(base, _ASK, "k", total=30, idle=2, think=10, retries=2, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert len(srv.bodies) == 3
+
+
+def test_grok_keeps_a_partial_answer(monkeypatch):
+    # the answer was being written when the overall limit passed: return what there is, marked as cut
+    t = _load_tandem(monkeypatch)
+    piece = _sse({"model": "grok-test", "choices": [{"delta": {"content": "word "}}]})
+    srv, base = _fake_xai_seq([(200, [(0.25, piece)] * 40)])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=2, idle=1, think=1, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"].startswith("word word")
+    assert "cut off" in data["cut"]
+    assert len(srv.bodies) == 1
+
+
+def test_grok_model_without_effort_setting(monkeypatch):
+    # a model that rejects reasoning_effort is asked once more without it, with no thinking limit
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([
+        (200, [(0.25, _thinking())] * 40),
+        (400, [(0.0, b'{"error":"This model does not support `reasoning_effort`"}')]),
+        (200, [(0.25, _thinking())] * 6 + _answer("slow but whole")),
+    ])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=1, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "slow but whole"
+    assert data["effort"] is None and "reasoning_effort" not in srv.bodies[2]
+
+
+def test_grok_retries_a_blank_answer(monkeypatch):
+    # only whitespace came back: that is not an answer, so ask again
+    t = _load_tandem(monkeypatch)
+    blank = [(0.0, _sse({"model": "grok-test", "choices": [{"delta": {"content": "\n "}}]})), (0.0, b"data: [DONE]\n\n")]
+    srv, base = _fake_xai_seq([(200, blank), (200, _answer())])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=10, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"].strip() == "fine" and data["attempts"] == 2
+
+
+def test_grok_blank_text_does_not_stop_the_fallback(monkeypatch):
+    # a stray newline early on must not count as "the answer has started"
+    t = _load_tandem(monkeypatch)
+    nl = _sse({"model": "grok-test", "choices": [{"delta": {"content": "\n"}}]})
+    srv, base = _fake_xai_seq([(200, [(0.0, nl)] + [(0.25, _thinking())] * 40), (200, _answer("light answer"))])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=1, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "light answer" and data["effort"] == "low"
+
+
+def test_grok_retries_an_empty_one_piece_reply(monkeypatch):
+    t = _load_tandem(monkeypatch)
+    whole = json.dumps({"model": "grok-test", "choices": [{"message": {"content": "one piece"}}]}).encode()
+    srv, base = _fake_xai_seq([
+        (200, [(0.0, b"")], "application/json"),
+        (200, [(0.0, b'{"model": "grok-te')], "application/json"),
+        (200, [(0.0, whole)], "application/json"),
+    ])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=10, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "one piece" and data["attempts"] == 3
+
+
+def test_grok_tls_drop_is_retried_and_keeps_text(monkeypatch):
+    import ssl
+    t = _load_tandem(monkeypatch)
+
+    class Dropping:
+        """A reply whose line breaks, the way a TLS connection closed without notice does."""
+        headers = {"Content-Type": "text/event-stream"}
+
+        def __init__(self, lines):
+            self.lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def __iter__(self):
+            for line in self.lines:
+                yield line
+            raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+
+    text = _sse({"model": "grok-test", "choices": [{"delta": {"content": "half an answer"}}]})
+    monkeypatch.setattr(t.urllib.request, "urlopen", lambda *a, **k: Dropping([_thinking()]))
+    import pytest
+    with pytest.raises(t.GrokTransient):
+        t.xai_chat("http://x", _ASK, "k", total=30, idle=2)
+    monkeypatch.setattr(t.urllib.request, "urlopen", lambda *a, **k: Dropping([text]))
+    data = t.xai_chat("http://x", _ASK, "k", total=30, idle=2)
+    assert data["choices"][0]["message"]["content"] == "half an answer" and "cut off" in data["cut"]
+
+
+def test_grok_overall_limit_holds_on_a_stalled_line(monkeypatch):
+    # the idle wait must shrink as the overall limit nears, so a stall cannot run past it
+    import time
+    import pytest
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(200, [(0.4, _thinking())] * 4 + [(30, b"data: [DONE]\n\n")])])
+    t0 = time.time()
+    try:
+        with pytest.raises(RuntimeError):
+            t.grok_answer(base, _ASK, "k", total=3, idle=10, think=20, retries=0, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert time.time() - t0 < 5

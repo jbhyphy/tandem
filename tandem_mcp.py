@@ -22,6 +22,7 @@ Print one with:  tandem_mcp.py --brief [folder]
 import array
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat as statmod
 import sqlite3
 import subprocess
@@ -90,12 +92,18 @@ START_CWD = os.getcwd()
 # Default is the home folder unless TANDEM_ANCHOR or TANDEM_LEDGER_DIR is set.
 ANCHOR = os.environ.get("TANDEM_ANCHOR", os.path.join(LEDGER_DIR, "anchor.json") if os.environ.get("TANDEM_LEDGER_DIR") else os.path.join(HOME, ".tandem", "anchor.json"))
 TIMEOUT = int(os.environ.get("TANDEM_TIMEOUT", "300"))
-# Grok over HTTP has its own two limits (changed 2026-12-27). grok-4.7 can think for four to five
+# Grok over HTTP has its own limits (changed 2026-12-27). grok-4.7 can think for four to five
 # minutes before it writes a word, and the old single 300 second wait cut those answers off as
-# "timed out". The answer is now streamed: GROK_TIMEOUT is the most one answer may take in all,
-# GROK_IDLE is how long xAI may send nothing at all before the call is treated as hung.
-GROK_TIMEOUT = int(os.environ.get("TANDEM_GROK_TIMEOUT", "600"))
+# "timed out". The answer is now streamed, and a call goes through these steps:
+#   GROK_THINK    seconds of full thinking with no answer text before the question is asked again
+#                 with lighter thinking (reasoning_effort=low), so a reply still arrives
+#   GROK_IDLE     seconds xAI may send nothing at all before the attempt is treated as hung
+#   GROK_RETRIES  extra attempts after a dropped line, a hung attempt or a busy server
+#   GROK_TIMEOUT  the most one call may take in all, every attempt included
+GROK_TIMEOUT = int(os.environ.get("TANDEM_GROK_TIMEOUT", "900"))
+GROK_THINK = int(os.environ.get("TANDEM_GROK_THINK", "360"))
 GROK_IDLE = int(os.environ.get("TANDEM_GROK_IDLE", "120"))
+GROK_RETRIES = int(os.environ.get("TANDEM_GROK_RETRIES", "2"))
 NESTED = os.environ.get("TANDEM_DEPTH") is not None
 MAX_OUT = 60000
 # Optional: a folder (say, on an external drive) that must hold every temp file and worktree.
@@ -787,37 +795,88 @@ def _xai_api_key():
     return ""
 
 
-def xai_chat(base, body, api_key, total=None, idle=None):
-    """Ask xAI for one chat answer and return it in the usual one-piece shape.
+class GrokSlow(RuntimeError):
+    """Full thinking passed the thinking limit with no answer text yet."""
+
+
+class GrokTransient(RuntimeError):
+    """An attempt that failed in a way worth trying again: hung, dropped, busy or empty."""
+
+
+def xai_chat(base, body, api_key, total=None, idle=None, think=None):
+    """One streamed attempt at a chat answer from xAI, returned in the usual one-piece shape.
 
     Changed 2026-12-27: the answer is streamed. Grok sends its thinking as it goes, so a slow answer
     keeps the line busy and is waited for (up to `total` seconds), while a line that goes quiet for
     `idle` seconds fails fast. Before this, one 300 second wait covered both, and hard questions
     that needed about five minutes of thinking were recorded as "timed out".
+
+    `think` is a limit on thinking alone: past it with no answer text, GrokSlow is raised so the
+    caller can ask again with lighter thinking. Once answer text has started it is never thrown
+    away: if the line then drops, hangs or runs out of time, what arrived is returned with a "cut"
+    note. Use grok_answer(), which adds the retries and the fallback, unless you want one attempt.
     """
     total = GROK_TIMEOUT if total is None else total
-    idle = min(GROK_IDLE if idle is None else idle, total)
+    idle = max(1, min(GROK_IDLE if idle is None else idle, total))
     body = dict(body, stream=True, stream_options={"include_usage": True})
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
     t0 = time.time()
-    parts, model, usage, wrote = [], None, None, False
+    # `wrote` means real answer text has arrived. Whitespace alone does not count: a stray newline
+    # must not stop the lighter-thinking fallback or be handed back as "the answer".
+    parts, model, usage, finished, wrote = [], None, None, False, False
+
+    def answer(cut=None):
+        out = {"model": model, "usage": usage, "choices": [{"message": {"content": "".join(parts)}}]}
+        if cut:
+            out["cut"] = f"Grok's answer was cut off after {round(time.time() - t0)} seconds: {cut}."
+        return out
+
+    def wait_at_most(r):
+        """Shrink the silent-line wait as the overall limit nears, so a stall cannot run past it."""
+        secs = max(1.0, min(idle, total - (time.time() - t0)))
+        try:
+            r.fp.raw._sock.settimeout(secs)      # no public way to change it on an open reply
+        except Exception:
+            pass                                 # not a plain socket reply: the opening wait still applies
+        return secs
+
+    waited = idle
     try:
         with urllib.request.urlopen(req, timeout=idle) as r:
             if "event-stream" not in (r.headers.get("Content-Type") or ""):
-                raw = r.read()                       # an upstream that answered in one piece anyway
-                return json.loads(raw) if raw.strip() else {}
+                # an upstream that answered in one piece anyway: hold it to the same standard
+                raw = r.read()
+                whole = said = None
+                try:
+                    whole = json.loads(raw) if raw.strip() else None
+                    said = whole["choices"][0]["message"]["content"]
+                except (ValueError, KeyError, IndexError, TypeError):
+                    whole = whole if isinstance(whole, dict) else None
+                if whole and whole.get("error"):
+                    err = whole["error"]
+                    raise GrokTransient("xAI error: " + str(err.get("message") if isinstance(err, dict) else err)[:500])
+                if not (isinstance(said, str) and said.strip()):
+                    raise GrokTransient("xAI answered in one piece with no usable answer in it")
+                return whole
+            waited = wait_at_most(r)
             for line in r:
                 stop_check()
-                if time.time() - t0 > total:
-                    raise RuntimeError(f"xAI did not finish within {total} seconds "
-                                       f"({'it was still writing its answer' if wrote else 'it was still thinking'}). "
+                spent = time.time() - t0
+                if spent > total:
+                    if wrote:
+                        return answer("the time limit passed while it was still writing")
+                    raise RuntimeError(f"xAI did not finish within {round(total)} seconds (it was still thinking). "
                                        "Raise TANDEM_GROK_TIMEOUT to wait longer.")
+                if think is not None and not wrote and spent > think:
+                    raise GrokSlow(f"Grok was still thinking after {round(think)} seconds")
+                waited = wait_at_most(r)
                 line = line.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
                 item = line[5:].strip()
                 if item == "[DONE]":
+                    finished = True
                     break
                 try:
                     j = json.loads(item)
@@ -827,19 +886,93 @@ def xai_chat(base, body, api_key, total=None, idle=None):
                     continue
                 if j.get("error"):
                     err = j["error"]
-                    raise RuntimeError("xAI error: " + str(err.get("message") if isinstance(err, dict) else err)[:500])
+                    err = str(err.get("message") if isinstance(err, dict) else err)[:500]
+                    if wrote:
+                        return answer("xAI reported an error (" + err + ")")
+                    raise GrokTransient("xAI error: " + err)
                 model = j.get("model") or model
                 if isinstance(j.get("usage"), dict):
                     usage = j["usage"]
                 for ch in j.get("choices") or []:
-                    piece = (ch.get("delta") or {}).get("content") if isinstance(ch, dict) else None
+                    if not isinstance(ch, dict):
+                        continue
+                    piece = (ch.get("delta") or {}).get("content")
                     if piece:
-                        parts.append(str(piece)); wrote = True
+                        parts.append(str(piece))
+                        wrote = wrote or bool(str(piece).strip())
+                    if ch.get("finish_reason"):
+                        finished = True
     except (TimeoutError, socket.timeout):   # two names until Python 3.10 made them one
         # only a read can land here: a connection that never opens is a URLError, handled by the caller
-        raise RuntimeError(f"xAI sent nothing for {idle} seconds, so the call was stopped as hung "
-                           f"(after {round(time.time() - t0)} seconds in all).")
-    return {"model": model, "usage": usage, "choices": [{"message": {"content": "".join(parts)}}]}
+        if wrote:
+            return answer(f"xAI sent nothing more for {round(waited)} seconds")
+        if time.time() - t0 >= total - 1:
+            raise RuntimeError(f"xAI did not finish within {round(total)} seconds (the line had gone quiet). "
+                               "Raise TANDEM_GROK_TIMEOUT to wait longer.")
+        raise GrokTransient(f"xAI sent nothing for {round(waited)} seconds, so the call was stopped as hung "
+                            f"(after {round(time.time() - t0)} seconds in all).")
+    except (ConnectionError, http.client.HTTPException, ssl.SSLError) as e:
+        # the line dropped mid-answer. ssl.SSLError covers a TLS line closed without notice, which
+        # is neither a ConnectionError nor an HTTPException.
+        if wrote:
+            return answer("the connection dropped")
+        raise GrokTransient(f"the connection to xAI dropped ({e.__class__.__name__})")
+    if not wrote:
+        raise GrokTransient("xAI closed the answer before writing anything")
+    return answer(None if finished else "the connection closed early")
+
+
+_GROK_BUSY = (408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529)
+
+
+def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=None, sleep=time.sleep):
+    """Ask Grok and do what it takes to come back with an answer (added 2026-12-27).
+
+    - A dropped line, a hung attempt, a busy server (429 or 5xx) or an empty answer is tried again,
+      up to `retries` more times in a row, with a short pause between.
+    - Full thinking that passes `think` seconds with no answer text is stopped and the question is
+      asked again with reasoning_effort=low. A model that rejects that setting is asked once more
+      without it and with no thinking limit.
+    - A request xAI refuses (bad key, unknown model, bad request) fails at once: asking again cannot help.
+    - Everything together stays inside `total` seconds.
+    The result carries "attempts" and "effort" (None, or "low" when the fallback answered).
+    """
+    total = GROK_TIMEOUT if total is None else total
+    think = GROK_THINK if think is None else think
+    retries = GROK_RETRIES if retries is None else retries
+    t0, attempts, in_a_row, effort, last = time.time(), 0, 0, None, "no attempt was made"
+    while True:
+        left = total - (time.time() - t0)
+        if left < 1:
+            raise RuntimeError(f"Grok did not answer within {round(total)} seconds over {attempts} attempts "
+                               f"(last: {last}). Raise TANDEM_GROK_TIMEOUT to wait longer.")
+        stop_check()
+        attempts += 1
+        try:
+            data = xai_chat(base, dict(body, reasoning_effort=effort) if effort else body, api_key,
+                            total=left, idle=idle, think=think if (think is not None and think < left) else None)
+            if isinstance(data, dict):
+                data["attempts"], data["effort"] = attempts, effort
+            return data
+        except GrokSlow as e:
+            effort, think, in_a_row, last = "low", None, 0, str(e)
+            continue
+        except GrokTransient as e:
+            last = str(e)
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")[:500]
+            if effort and e.code == 400 and "reasoning_effort" in text:
+                effort, last = None, "this model has no lighter thinking setting"
+                continue
+            if e.code not in _GROK_BUSY:
+                raise RuntimeError(f"xAI error {e.code}: {text}")
+            last = f"xAI error {e.code}: {text}"
+        except urllib.error.URLError as e:
+            last = f"xAI did not answer ({e.reason})"
+        in_a_row += 1
+        if in_a_row > retries:
+            raise RuntimeError(f"Grok failed {in_a_row} times in a row (last: {last})")
+        sleep(min(2 * in_a_row * in_a_row, max(0, total - (time.time() - t0))))
 
 
 def _vwr_xai_channel():
@@ -908,7 +1041,7 @@ def ask_grok(args):
                     pass
         stop_check()
         try:
-            data = xai_chat(base, body, api_key)      # streamed, with its own limits: see GROK_TIMEOUT
+            data = grok_answer(base, body, api_key)   # streamed, retried, with a lighter-thinking fallback
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"xAI error {e.code}: {e.read().decode(errors='replace')[:500]}")
         except urllib.error.URLError as e:
@@ -919,6 +1052,14 @@ def ask_grok(args):
             text = str(data["choices"][0]["message"]["content"] or "").strip()
         except (KeyError, IndexError, TypeError):
             raise RuntimeError("xAI returned an answer with no message in it")
+        if not text:
+            raise RuntimeError("xAI returned an empty answer")
+        # tell the reader when the answer is not a full-thinking, complete one
+        if data.get("effort"):
+            text += (f"\n\n(Note from tandem: Grok answered with lighter thinking, because full thinking "
+                     f"had produced no answer after {GROK_THINK} seconds.)")
+        if data.get("cut"):
+            text += f"\n\n(Note from tandem: {data['cut']} The text above is incomplete.)"
     except Exception as e:
         failed("grok", "ask_grok", "xai-grok", args, folder, t0, e)
         raise
@@ -932,6 +1073,9 @@ def ask_grok(args):
         "tokens": {"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens")},
         "seconds": round(time.time() - t0, 1),
         "vwr": {"path": via, "session": session},
+        # how the answer was reached, so a retried, lighter or cut answer is visible in the ledger
+        "attempts": data.get("attempts"), "reasoning_effort": data.get("effort") or "default",
+        "cut": bool(data.get("cut")),
     }, prompt=args["prompt"], response=text)
     return text
 
