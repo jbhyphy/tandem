@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "session_brief.py")
 const FALLBACK =
-  "Tandem briefs are unavailable. Tandem is tiered: call panel for big decisions, plans, stuck work and security; review anything that ships; skip simple questions, small edits and lookups."
+  "Tandem briefs are unavailable. Tandem is tiered: call panel for big decisions, plans, stuck work and security; review anything that ships, and call review as part of any review the user asks for; skip simple questions, small edits and lookups."
 const CACHE_MS = 60_000
 
 const cache = new Map<string, { text: string; at: number }>()

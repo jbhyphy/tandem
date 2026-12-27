@@ -1452,7 +1452,7 @@ ALL_TOOLS = {
     }),
     "review": (review, {
         "name": "review",
-        "description": f"Cold adversarial review by the other agent ({NAMES[OTHER]}): it tries to refute the work and answers VERDICT: pass or fail with concrete findings. Pass ONLY the original ask, any constraints and the finished work or diff; never your own reasoning. Treat a fail with a concrete scenario as a real blocker.",
+        "description": f"Cold adversarial review by the other agent ({NAMES[OTHER]}): it tries to refute the work and answers VERDICT: pass or fail with concrete findings. Pass ONLY the original ask, any constraints and the finished work or diff; never your own reasoning. Treat a fail with a concrete scenario as a real blocker. Call it on anything that ships, and whenever the user asks for a review (code, project, business or plan): do your own pass first, then call this with the work under review as the artifact (the code, diff, document or plan itself, not your own findings) before you answer.",
         "inputSchema": {"type": "object", "required": ["task", "artifact"], "properties": {
             "task": {"type": "string", "description": "What was asked for, in the requester's terms."},
             "artifact": {"type": "string", "description": "The finished work to review: a diff, a document, or a description plus file paths the reviewer can read in cwd."},

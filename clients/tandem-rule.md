@@ -16,7 +16,9 @@ Call `panel` **before** you answer or edit when the task is any of these:
 - a security, auth, payments, secrets or data-loss question
 - any change you could not undo in a minute
 
-Call `review` on anything that ships (push, deploy, publish, send) and at the end of a full business, project or code review.
+Call `review` on anything that ships (push, deploy, publish, send).
+
+When the user asks for a review (code, project, business or plan), tandem is part of the review: do your own pass, then call `review` with the work under review (the code, diff, document or plan itself, not your own findings or reasoning) before you answer. This is not optional and is not delegation.
 
 Skip tandem for simple questions, small edits, lookups, formatting and follow-up questions in the same thread: answer those directly. This holds in every model client. If you cannot tell which side a task is on, call `panel`.
 

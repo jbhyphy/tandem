@@ -24,7 +24,7 @@ import project_brief  # noqa: E402
 
 TIERED = (
     "Tandem is tiered: call panel for big decisions, plans, stuck work and security; "
-    "review anything that ships; skip simple questions, small edits and lookups. Always pass cwd."
+    "review anything that ships, and call review as part of any review the user asks for; skip simple questions, small edits and lookups. Always pass cwd."
 )
 
 FLAG_HOSTS = {

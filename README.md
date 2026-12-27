@@ -112,7 +112,7 @@ The rule is tiered. Calling every model on every turn burns the daily allowance 
 - security, auth, payments, secrets and data-loss questions
 - any change you could not undo in a minute
 
-A review is for anything that ships. Small edits, lookups and follow-ups skip tandem.
+A review is for anything that ships, and for any review you ask for (code, project, business or plan): the seat does its own pass, then calls `review` on the work itself. Small edits, lookups and follow-ups skip tandem.
 
 ## The ledger
 
