@@ -2,7 +2,7 @@
 
 One small MCP server that lets your AI coding agents ask each other.
 
-Claude Code, Antigravity (`agy`), Grok and a local Ollama model each get the same set of tools: ask another model, put one question to all of them at once, get a cold review, debate a plan, or hand off a scoped edit. Every call that reaches a model is written to a hash-chained ledger and signed with a key that belongs to that model's seat, so there is a tamper-evident record of which model was asked, when, and for which project.
+Claude Code, Antigravity (`agy`), Grok, a local Ollama model, and other MCP clients such as Codex, OpenCode and Gemini CLI each get the same set of tools: ask another model, put one question to all of them at once, get a cold review, debate a plan, or hand off a scoped edit. Every call that reaches a model is written to a hash-chained ledger and signed with a key that belongs to that model's seat, so there is a tamper-evident record of which model was asked, when, and for which project.
 
 It is three small Python files with no dependencies. It runs on the system Python (3.9 or later) on macOS and Linux, and needs OpenSSH's `ssh-keygen` (with `-Y` signing, OpenSSH 8.1 or later) for the ledger. Windows is not supported natively.
 
@@ -18,7 +18,7 @@ One model reviewing its own work tends to agree with itself. A second model from
 | `ask_ollama` | Ask a local Ollama model. Free and private, and much weaker. Cloud-hosted Ollama models are refused. |
 | `panel` | The same question to every other seat at once, answers side by side. |
 | `review` | A cold pass or fail review by another model, prompted to refute. It sees the task and the finished work, never your reasoning. |
-| `plan_debate` | Another model critiques a plan and a fresh copy of the host revises it, up to 3 rounds. |
+| `plan_debate` | Another model critiques a plan and a fresh reviser answers, up to 3 rounds. The host revises when it is Claude, Antigravity or Grok. Any other host uses Antigravity, unless Antigravity is the critic, in which case Claude revises. |
 | `delegate_edit` | Hand a small coding task to another agent. It works in a separate git worktree on a new `tandem/` branch. Nothing is committed or merged. |
 | `local_search` | Search a folder by meaning using local Ollama embeddings. Nothing leaves the machine. |
 
@@ -42,6 +42,8 @@ Then register the server in each client, with `--host` set to that client's name
 claude mcp add --scope user tandem -- /usr/bin/python3 /path/to/tandem/tandem_mcp.py --host claude
 ```
 
+Then set `"timeout": 3600000` on that server in `~/.claude.json`.
+
 **Antigravity** (`~/.gemini/config/mcp_config.json`)
 
 ```json
@@ -49,7 +51,8 @@ claude mcp add --scope user tandem -- /usr/bin/python3 /path/to/tandem/tandem_mc
   "mcpServers": {
     "tandem": {
       "command": "/usr/bin/python3",
-      "args": ["/path/to/tandem/tandem_mcp.py", "--host", "agy"]
+      "args": ["/path/to/tandem/tandem_mcp.py", "--host", "agy"],
+      "timeoutSeconds": 3600
     }
   }
 }
@@ -62,8 +65,36 @@ claude mcp add --scope user tandem -- /usr/bin/python3 /path/to/tandem/tandem_mc
 command = "/usr/bin/python3"
 args = ["/path/to/tandem/tandem_mcp.py", "--host", "grok"]
 enabled = true
-tool_timeout_sec = 600
+tool_timeout_sec = 3600
 ```
+
+`plan_debate` can run for several seat calls in a row. Each call can wait 300 seconds (a Grok call over HTTP up to 600), then up to 10 more while the process is stopped, and Antigravity may spend 20 seconds checking its allowance and then retry an empty answer once. Three rounds on a Claude host can therefore run past 2600 seconds. Give each client 3600 seconds, or the matching millisecond value, so a debate is not cut off while those calls are still running. Antigravity's default tool timeout is 180 seconds, so set `timeoutSeconds` on its tandem entry. Claude Code's default tool timeout is long, but a stdio call with no progress stops after 30 minutes unless that server sets a longer `timeout` in milliseconds.
+
+**Codex**
+
+```sh
+codex mcp add tandem -- /usr/bin/python3 /path/to/tandem/tandem_mcp.py --host codex
+```
+
+Then set `tool_timeout_sec = 3600` under `[mcp_servers.tandem]` in `~/.codex/config.toml`. Put the standing rule in `~/.codex/AGENTS.md`. Session start can run `python3 /path/to/tandem/session_brief.py --codex` from `~/.codex/hooks.json`. Codex skips a new hook until you trust it with `/hooks`.
+
+**OpenCode**
+
+```sh
+opencode mcp add tandem --global -- /usr/bin/python3 /path/to/tandem/tandem_mcp.py --host opencode
+```
+
+Put the standing rule in `~/.config/opencode/AGENTS.md`. Set `"codemode": false` on the tandem server so the tools appear as `tandem_<tool>` on the model's own tool list. Set the server `timeout.execution` to `3600000`. OpenCode has no session-start hook, so load `clients/opencode-brief` as a plugin if you want the project brief on each primary model call.
+
+**Gemini CLI**
+
+```sh
+gemini mcp add -s user --timeout 3600000 tandem -- /usr/bin/python3 /path/to/tandem/tandem_mcp.py --host gemini
+```
+
+Put the standing rule in `~/.gemini/GEMINI.md`. Antigravity also reads that file, so the rule should tell Antigravity to follow `~/.gemini/config/rules/tandem.md`. Session start can run `python3 /path/to/tandem/session_brief.py --gemini` from the `hooks` block in `~/.gemini/settings.json`. Gemini CLI folder trust is on by default: an untrusted folder does not load MCP servers, hooks, or `GEMINI.md`. Trust the project folder, or start that session with `--skip-trust`. Keep Antigravity on `--host agy` in `~/.gemini/config/mcp_config.json`.
+
+**Cursor**, if that app is installed: register the same server in `~/.cursor/mcp.json` with `--host cursor`, and put the standing rule in `~/.cursor/rules/`. Cursor has no session-start brief in this setup. The rule can tell it to print one with `python3 tandem_mcp.py --brief <folder>`.
 
 **Anything else that speaks MCP over stdio**: register it with `--host cli`, which offers every seat.
 
@@ -71,7 +102,7 @@ For Grok, set `XAI_API_KEY` in the environment. For Ollama, pull a model yoursel
 
 ## Tell each agent when to use it
 
-Registering the server only makes the tools available. To have an agent reach for them, give it a standing rule. `clients/tandem-rule.md` is the one this project uses: copy it into each client's rules file (`~/.claude/CLAUDE.md`, `~/.gemini/config/rules/`, `~/.grok/rules/`) and replace `<NAME>`.
+Registering the server only makes the tools available. To have an agent reach for them, give it a standing rule. `clients/tandem-rule.md` is the one this project uses: copy it into each client's rules file (`~/.claude/CLAUDE.md`, `~/.gemini/config/rules/`, `~/.grok/rules/`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.cursor/rules/`) and replace `<NAME>`.
 
 The rule is tiered. Calling every model on every turn burns the daily allowance and adds a wait to small answers, so the panel is for:
 
@@ -98,7 +129,7 @@ The ledger stores a SHA-256 hash of the prompt and of the answer, not their text
 
 The ledger also names your folders and projects, so it is ignored by git and should stay that way.
 
-The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCHOR`), so a swapped or truncated ledger is caught. One consequence: two clones under the same home folder share that anchor, and once both have made calls, `--verify` fails in each. Give each clone its own `TANDEM_ANCHOR`, or set `TANDEM_LEDGER_DIR`, which keeps the anchor inside that folder.
+The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCHOR`), so a swapped or truncated ledger is caught. Point `TANDEM_ANCHOR` at another folder if that note should not live in the home directory. Copy the current anchor first, or the next `--verify` fails. Keeping the anchor off the ledger's folder still catches a swapped ledger; keeping it on another disk as well catches a swapped disk. If `tandem.local.json` is present but unreadable, Tandem stops instead of falling back to the home-folder anchor. If `TANDEM_SCRATCH` is set and `TANDEM_ANCHOR` is not, Tandem also stops, so a missing or misspelled anchor key cannot send that note back to the home folder. When scratch is set, the anchor path must be absolute. If the ledger already has lines and that anchor file is missing, Tandem refuses the call instead of writing a new anchor. One consequence: two clones under the same home folder share that anchor, and once both have made calls, `--verify` fails in each. Give each clone its own `TANDEM_ANCHOR`, or set `TANDEM_LEDGER_DIR`, which keeps the anchor inside that folder.
 
 ## Safety limits
 
@@ -108,6 +139,10 @@ The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCH
 - `delegate_edit` only works inside a git repository and only ever writes to a separate worktree.
 - `local_search` skips files that look like secrets.
 
+## Grok and long answers
+
+Changed 2026-12-27. `grok-4.7` can think for four to five minutes before it writes a word. `ask_grok` used to wait once, for `TANDEM_TIMEOUT` seconds, and recorded those answers as `timed out`. It now streams the answer over HTTP and uses two limits of its own: `TANDEM_GROK_TIMEOUT` for the whole answer and `TANDEM_GROK_IDLE` for a line that has gone quiet. Slow thinking is waited for; a hung connection still fails fast. `read_files=true` runs the Grok CLI and still uses `TANDEM_TIMEOUT`. A panel now waits up to `TANDEM_GROK_TIMEOUT` for the Grok seat.
+
 ## Settings
 
 Set these in the environment, or in a `tandem.local.json` file beside the script (see `tandem.local.example.json`). The environment wins.
@@ -116,13 +151,16 @@ Set these in the environment, or in a `tandem.local.json` file beside the script
 |---|---|---|
 | `TANDEM_DAILY_CALLS` | `40` | Calls allowed per cloud seat per day |
 | `TANDEM_TIMEOUT` | `300` | Seconds to wait for one agent |
+| `TANDEM_GROK_TIMEOUT` | `600` | Most seconds one `ask_grok` answer over HTTP may take in all |
+| `TANDEM_GROK_IDLE` | `120` | Seconds xAI may send nothing before `ask_grok` is stopped as hung |
 | `TANDEM_OLLAMA_MODEL` | `qwen2.5:0.5b` | Local model for `ask_ollama` |
 | `TANDEM_EMBED_MODEL` | `nomic-embed-text` | Local model for `local_search` |
 | `TANDEM_GROK_MODEL` | `grok-4.7` | Model for `ask_grok` |
 | `TANDEM_AGY_MODEL` | `gemini-4-hydrogen-medium` | Model for `ask_agy` |
+| `TANDEM_AGY_COMMANDS` | (unset) | Shell commands your Antigravity settings already allow, comma separated. Tandem tells Antigravity it may use only these; any other command ends its run with no answer |
 | `TANDEM_LEDGER_DIR` | `ledger/` beside the script | Where the ledger and keys live |
 | `TANDEM_ANCHOR` | `~/.tandem/anchor.json`, or `anchor.json` inside `TANDEM_LEDGER_DIR` when that is set | Where the ledger's latest state is noted |
-| `TANDEM_SCRATCH` | (unset) | A folder that must hold all temp files and worktrees. If set and missing, tandem stops instead of writing elsewhere |
+| `TANDEM_SCRATCH` | (unset) | A folder that must hold all temp files and worktrees. If set and missing, tandem stops instead of writing elsewhere. If set, `TANDEM_ANCHOR` must also be set |
 | `TANDEM_WORKTREES` | `~/.tandem/tandem-worktrees`, or `tandem-worktrees` inside `TANDEM_SCRATCH` when that is set | Where `delegate_edit` puts its worktrees |
 | `TANDEM_XAI_KEYCHAIN` | (unset) | macOS Keychain items to try for the xAI key, as `service:account`, comma separated |
 | `TANDEM_VWR_DIR` | `~/.vwr/app` | A Verified Work Record checkout (optional, below) |

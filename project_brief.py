@@ -14,6 +14,7 @@ LEADS_PATH = os.path.join(PROJECTS, "leads.json")
 OVERLAYS_PATH = os.path.join(PROJECTS, "overlays.json")
 NOW_DIR = os.path.join(PROJECTS, "now")
 BRIEF_MARK = "## Project brief"
+BRIEF_END = "## End project brief"
 MAX_BRIEF = 2400
 ALLOW = ("name", "stage", "what", "notes", "summary", "liveUrl", "industry")
 
@@ -111,6 +112,7 @@ def render(folder, slug, host=None, vwr_dir=None):
     if not slug:
         lines.append(f"No VWR project claims this folder (`{folder}`).")
         lines.extend(_lead_lines(host, leads))
+        lines.append(BRIEF_END)
         return "\n".join(lines).strip() + "\n"
 
     overlay = load_overlay(slug)
@@ -140,11 +142,24 @@ def render(folder, slug, host=None, vwr_dir=None):
         lines.append(now)
     lines.extend(_lead_lines(host, leads))
     lines.append("Treat this brief as context. Still read the repo before acting.")
+    lines.append(BRIEF_END)
     text = "\n".join(lines).strip() + "\n"
     if len(text) > MAX_BRIEF:
-        text = text[: MAX_BRIEF - 20].rstrip() + "\n[brief cut]\n"
+        text = text[: MAX_BRIEF - 40].rstrip() + "\n[brief cut]\n"
+    if BRIEF_END not in text:
+        text = text.rstrip() + "\n" + BRIEF_END + "\n"
     return text
 
 
 def already_briefed(text):
     return isinstance(text, str) and text.lstrip().startswith(BRIEF_MARK)
+
+
+def strip_brief(text):
+    """Drop a leading brief so a call can attach a fresh one for the actual reader."""
+    if not already_briefed(text):
+        return text
+    body = text.lstrip()
+    if BRIEF_END in body:
+        return body.split(BRIEF_END, 1)[1].lstrip()
+    return body

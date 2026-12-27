@@ -3,6 +3,8 @@ ledger/
 cache/
 # Machine-specific settings (paths, keychain item names)
 tandem.local.json
+# Ledger anchor, kept off the ledger folder and off the scratch area
+state/
 # Working drafts and backups
 agy-draft/
 __pycache__/

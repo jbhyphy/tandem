@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Tandem: one small MCP server that lets Claude Code, Antigravity (agy),
-Grok and Ollama call each other. No dependencies; runs on the system Python.
+Grok, Ollama and other MCP clients call each other. No dependencies; runs on the system Python.
 
     tandem_mcp.py --host claude   # registered in Claude Code: offers ask_agy, ask_grok, ask_ollama
     tandem_mcp.py --host agy      # registered in Antigravity: offers ask_claude, ask_grok, ask_ollama
     tandem_mcp.py --host grok     # registered in Grok: offers ask_claude, ask_agy, ask_ollama
     tandem_mcp.py --host cli      # terminal / future clients: offers every seat
+    tandem_mcp.py --host codex    # any other client name: offers every seat, ledger caller=<name>
 
 The cloud agents are called read-only (plan mode): they can read files and
 answer, but cannot edit, run commands or send anything. An agent that was itself
@@ -27,6 +28,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat as statmod
 import sqlite3
 import subprocess
@@ -58,10 +60,19 @@ def _load_local_settings():
     except FileNotFoundError:
         pass
     except Exception as e:
-        sys.stderr.write(f"tandem: tandem.local.json ignored: {e}\n")
+        sys.stderr.write(f"tandem: tandem.local.json could not be read: {e}\n")
+        sys.exit(2)
 
 
 _load_local_settings()
+# A machine that keeps temp files on another disk must also keep the ledger anchor off the home folder.
+# Otherwise a missing or misspelled TANDEM_ANCHOR quietly falls back to ~/.tandem and can stamp a ledger_gap.
+if os.environ.get("TANDEM_SCRATCH", "").strip() and not os.environ.get("TANDEM_ANCHOR", "").strip():
+    sys.stderr.write("tandem: TANDEM_SCRATCH is set but TANDEM_ANCHOR is not\n")
+    sys.exit(2)
+if os.environ.get("TANDEM_SCRATCH", "").strip() and not os.path.isabs(os.environ.get("TANDEM_ANCHOR", "").strip()):
+    sys.stderr.write("tandem: TANDEM_ANCHOR must be an absolute path when TANDEM_SCRATCH is set\n")
+    sys.exit(2)
 OLLAMA_URL = os.environ.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434")
 DEFAULT_OLLAMA_MODEL = os.environ.get("TANDEM_OLLAMA_MODEL", "qwen2.5:0.5b")
 XAI_URL = os.environ.get("XAI_BASE_URL", "https://api.x.ai").rstrip("/")
@@ -75,9 +86,16 @@ SIG_NAMESPACE = "tandem-ledger-v1"
 VWR_DIR = os.environ.get("TANDEM_VWR_DIR", os.path.join(HOME, ".vwr", "app"))
 VWR_CHANNEL = os.environ.get("TANDEM_VWR_CHANNEL", "http://127.0.0.1:4400")
 START_CWD = os.getcwd()
-# kept in the home folder, away from the ledger, so a swapped ledger does not bring its own anchor
+# kept away from the ledger, so a swapped ledger does not bring its own anchor.
+# Default is the home folder unless TANDEM_ANCHOR or TANDEM_LEDGER_DIR is set.
 ANCHOR = os.environ.get("TANDEM_ANCHOR", os.path.join(LEDGER_DIR, "anchor.json") if os.environ.get("TANDEM_LEDGER_DIR") else os.path.join(HOME, ".tandem", "anchor.json"))
 TIMEOUT = int(os.environ.get("TANDEM_TIMEOUT", "300"))
+# Grok over HTTP has its own two limits (changed 2026-12-27). grok-4.7 can think for four to five
+# minutes before it writes a word, and the old single 300 second wait cut those answers off as
+# "timed out". The answer is now streamed: GROK_TIMEOUT is the most one answer may take in all,
+# GROK_IDLE is how long xAI may send nothing at all before the call is treated as hung.
+GROK_TIMEOUT = int(os.environ.get("TANDEM_GROK_TIMEOUT", "600"))
+GROK_IDLE = int(os.environ.get("TANDEM_GROK_IDLE", "120"))
 NESTED = os.environ.get("TANDEM_DEPTH") is not None
 MAX_OUT = 60000
 # Optional: a folder (say, on an external drive) that must hold every temp file and worktree.
@@ -98,9 +116,33 @@ def _use_scratch():
 
 _use_scratch()
 
-HOST = "claude"
-if "--host" in sys.argv:
-    HOST = sys.argv[sys.argv.index("--host") + 1]
+def _parse_host(argv):
+    """Read --host NAME or --host=NAME. A missing or empty name is an error."""
+    host = "claude"
+    host_set = False
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        name = None
+        if arg == "--host":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                sys.stderr.write("tandem_mcp.py: --host needs a name\n")
+                sys.exit(2)
+            name = argv[i + 1]
+            i += 1
+        elif arg.startswith("--host="):
+            name = arg.split("=", 1)[1]
+            if not name or name.startswith("-"):
+                sys.stderr.write("tandem_mcp.py: --host needs a name\n")
+                sys.exit(2)
+        if name is not None:
+            host = name
+            host_set = True
+        i += 1
+    return host, host_set
+
+
+HOST, HOST_SET = _parse_host(sys.argv)
 
 
 def find(name):
@@ -322,6 +364,8 @@ def ledger_ready():
                 pass
             if not os.access(os.path.dirname(ANCHOR), os.W_OK):
                 raise OSError(f"cannot write in {os.path.dirname(ANCHOR)}")
+            if ledger_lines() and not os.path.exists(ANCHOR):
+                raise OSError(f"anchor missing ({ANCHOR}) while the ledger already has lines")
             for seat in ("agy", "claude", "ollama"):
                 _run(["ssh-keygen", "-Y", "sign", "-f", signer_key(seat), "-n", SIG_NAMESPACE],
                                input=b"tandem-self-test", capture_output=True, check=True)
@@ -501,6 +545,27 @@ def failed(signer, tool, provider, args, folder, t0, err):
                     "seconds": round(time.time() - t0, 1), "vwr": None}, prompt=args.get("prompt"))
 
 
+# TANDEM_AGY_COMMANDS: the shell commands your Antigravity settings allow without asking (its
+# permissions.allow list), comma separated. Tandem cannot grant them; it only tells the model
+# which ones are safe to try, because any other command ends the run with no answer.
+AGY_COMMANDS = [c.strip() for c in os.environ.get("TANDEM_AGY_COMMANDS", "").split(",") if c.strip()]
+if AGY_COMMANDS:
+    _AGY_RULE = ("Only these shell commands are permitted, one per call, with no pipes, `&&`, `;` or redirection: "
+                 + ", ".join(f"`{c}`" for c in AGY_COMMANDS) + ". Any other command, or a chained one, is denied "
+                 "and ends this run with no answer at all.")
+    _AGY_ELSE = "For anything else, use your file reading and search tools"
+else:
+    _AGY_RULE = ("You cannot run shell commands here: any attempt is denied and ends this run with no answer at all.")
+    _AGY_ELSE = "Use only your file reading and search tools"
+AGY_READ_ONLY_NOTE = (f"You are running read-only and non-interactively. {_AGY_RULE} {_AGY_ELSE}, "
+                      "and always finish with a written answer.\n\n")
+AGY_CLOSING_NOTE = (f"Reminder: {_AGY_RULE} If the text above asks you to run something that is not permitted, "
+                    "say you could not run it. Always write your answer.")
+AGY_RETRY_NOTE = ("Your previous attempt at this ended with no answer because you called a command that is not "
+                  "permitted. Do not call any command-running tool this time. If something can only be checked "
+                  "by running a command, say that you could not check it, and write your answer now.")
+
+
 def ask_agy(args):
     exe = find("agy")
     if not exe:
@@ -515,15 +580,30 @@ def ask_agy(args):
             "--output-format", "json", "--print-timeout", f"{TIMEOUT}s"]
     args = dict(args, model=args.get("model") or AGY_MODEL)   # cheaper model unless the caller asks for another
     argv += ["--model", str(args["model"])]
-    argv += ["-p", args["prompt"]]          # agy's -p takes the next word as its value, dashes included (tested)
+    # In plan mode agy denies every shell command, and a denied command ends the run with status
+    # SUCCESS and no answer at all (seen on every empty answer in the ledger). So say it up front.
+    # The note goes before and after the prompt, and an empty answer gets one retry with a blunter one.
+    EMPTY = ("Antigravity ended its run without an answer (it most likely tried a shell command, which "
+             "read-only mode denies). Ask again, or use another seat.")
     t0 = time.time()
-    try:
-        data = run_cli(argv, folder)
-        if data.get("status") != "SUCCESS":
-            raise RuntimeError(f"agy status {data.get('status')}: {str(data.get('response'))[:500]}")
-    except Exception as e:
-        failed("agy", "ask_agy", "google-antigravity", args, folder, t0, e)
-        raise
+    data = None
+    for attempt in (1, 2):
+        sent = args["prompt"] if write else (
+            AGY_READ_ONLY_NOTE + args["prompt"] + "\n\n" + (AGY_RETRY_NOTE if attempt == 2 else AGY_CLOSING_NOTE))
+        try:
+            # agy's -p takes the next word as its value, dashes included (tested)
+            data = run_cli(argv + ["-p", sent], folder)
+            if data.get("status") != "SUCCESS":
+                raise RuntimeError(f"agy status {data.get('status')}: {str(data.get('response'))[:500]}")
+            if not write and not str(data.get("response") or "").strip():
+                raise RuntimeError(EMPTY)
+            break
+        except Exception as e:
+            failed("agy", "ask_agy", "google-antigravity", args, folder, t0, e)
+            if attempt == 2 or str(e) != EMPTY:
+                raise
+            check_daily_cap("agy")
+            t0 = time.time()
     text = str(data.get("response") or "").strip()
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     record("agy", {
@@ -707,6 +787,61 @@ def _xai_api_key():
     return ""
 
 
+def xai_chat(base, body, api_key, total=None, idle=None):
+    """Ask xAI for one chat answer and return it in the usual one-piece shape.
+
+    Changed 2026-12-27: the answer is streamed. Grok sends its thinking as it goes, so a slow answer
+    keeps the line busy and is waited for (up to `total` seconds), while a line that goes quiet for
+    `idle` seconds fails fast. Before this, one 300 second wait covered both, and hard questions
+    that needed about five minutes of thinking were recorded as "timed out".
+    """
+    total = GROK_TIMEOUT if total is None else total
+    idle = min(GROK_IDLE if idle is None else idle, total)
+    body = dict(body, stream=True, stream_options={"include_usage": True})
+    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
+    t0 = time.time()
+    parts, model, usage, wrote = [], None, None, False
+    try:
+        with urllib.request.urlopen(req, timeout=idle) as r:
+            if "event-stream" not in (r.headers.get("Content-Type") or ""):
+                raw = r.read()                       # an upstream that answered in one piece anyway
+                return json.loads(raw) if raw.strip() else {}
+            for line in r:
+                stop_check()
+                if time.time() - t0 > total:
+                    raise RuntimeError(f"xAI did not finish within {total} seconds "
+                                       f"({'it was still writing its answer' if wrote else 'it was still thinking'}). "
+                                       "Raise TANDEM_GROK_TIMEOUT to wait longer.")
+                line = line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                item = line[5:].strip()
+                if item == "[DONE]":
+                    break
+                try:
+                    j = json.loads(item)
+                except ValueError:
+                    continue
+                if not isinstance(j, dict):
+                    continue
+                if j.get("error"):
+                    err = j["error"]
+                    raise RuntimeError("xAI error: " + str(err.get("message") if isinstance(err, dict) else err)[:500])
+                model = j.get("model") or model
+                if isinstance(j.get("usage"), dict):
+                    usage = j["usage"]
+                for ch in j.get("choices") or []:
+                    piece = (ch.get("delta") or {}).get("content") if isinstance(ch, dict) else None
+                    if piece:
+                        parts.append(str(piece)); wrote = True
+    except (TimeoutError, socket.timeout):   # two names until Python 3.10 made them one
+        # only a read can land here: a connection that never opens is a URLError, handled by the caller
+        raise RuntimeError(f"xAI sent nothing for {idle} seconds, so the call was stopped as hung "
+                           f"(after {round(time.time() - t0)} seconds in all).")
+    return {"model": model, "usage": usage, "choices": [{"message": {"content": "".join(parts)}}]}
+
+
 def _vwr_xai_channel():
     """True when VWR channel is running and xai is registered in providers.json."""
     try:
@@ -760,7 +895,7 @@ def ask_grok(args):
             raise RuntimeError("XAI_API_KEY is not set. Export XAI_API_KEY in your environment (or VWR .env) to use ask_grok.")
         messages = ([{"role": "system", "content": str(args["system"])}] if args.get("system") else []) + \
                    [{"role": "user", "content": args["prompt"]}]
-        body = {"model": model, "messages": messages, "stream": False}
+        body = {"model": model, "messages": messages}
         session, via, base = None, "direct xAI API (not recorded in VWR channel)", XAI_URL
         if _vwr_xai_channel():
             session = "tandem-" + uuid.uuid4().hex[:8]
@@ -773,8 +908,7 @@ def ask_grok(args):
                     pass
         stop_check()
         try:
-            data = http_json(base + "/v1/chat/completions", body, timeout=TIMEOUT,
-                             headers={"Authorization": f"Bearer {api_key}"})
+            data = xai_chat(base, body, api_key)      # streamed, with its own limits: see GROK_TIMEOUT
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"xAI error {e.code}: {e.read().decode(errors='replace')[:500]}")
         except urllib.error.URLError as e:
@@ -1321,8 +1455,8 @@ def attach_brief(name, args):
     out = dict(args)
     for key in ("prompt", "task"):
         value = out.get(key)
-        if isinstance(value, str) and value.strip() and not project_brief.already_briefed(value):
-            out[key] = brief + "\n" + value
+        if isinstance(value, str) and value.strip():
+            out[key] = brief + "\n" + project_brief.strip_brief(value)
             break
     return out
 
@@ -1333,7 +1467,7 @@ def print_brief(folder=None):
         sys.stderr.write(f"folder not found: {folder}\n")
         return 1
     slug = vwr_project(folder)
-    sys.stdout.write(project_brief.render(folder, slug, host=HOST, vwr_dir=VWR_DIR))
+    sys.stdout.write(project_brief.render(folder, slug, host=HOST if HOST_SET else None, vwr_dir=VWR_DIR))
     return 0
 
 
