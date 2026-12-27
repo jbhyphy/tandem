@@ -1462,7 +1462,7 @@ ALL_TOOLS = {
     }),
     "panel": (panel, {
         "name": "panel",
-        "description": "Second opinions in parallel: the same question goes to every other tandem seat at once (the other cloud agents and local Ollama), and the answers come back side by side. You are the remaining opinion. Use for big decisions, plans for multi-file or risky work, anything stuck after one real attempt, and security or data-loss questions; skip small edits, lookups and follow-ups.",
+        "description": "Second opinions in parallel: the same question goes to every other tandem seat at once (the other cloud agents and local Ollama), and the answers come back side by side. You are the remaining opinion. Use for big decisions, plans for multi-file or risky work, anything stuck after one real attempt, and security or data-loss questions; skip simple questions, small edits, lookups and follow-ups.",
         "inputSchema": {"type": "object", "required": ["prompt"], "properties": {"prompt": PROMPT, "cwd": CWD}},
     }),
     "plan_debate": (plan_debate, {

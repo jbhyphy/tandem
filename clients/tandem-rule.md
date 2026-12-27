@@ -18,7 +18,7 @@ Call `panel` **before** you answer or edit when the task is any of these:
 
 Call `review` on anything that ships (push, deploy, publish, send) and at the end of a full business, project or code review.
 
-Skip tandem for small edits, lookups, formatting and follow-up questions in the same thread. If you cannot tell which side a task is on, call `panel`.
+Skip tandem for simple questions, small edits, lookups, formatting and follow-up questions in the same thread: answer those directly. This holds in every model client. If you cannot tell which side a task is on, call `panel`.
 
 When you do call `panel`, pass the user's request plus the context the other models need (they see none of this conversation) and `cwd` = the absolute project folder. Then weigh the other seats' answers and give the best combined result.
 
