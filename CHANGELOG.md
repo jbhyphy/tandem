@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026/12/31
+
+- Added: an open seat. `ask_open` asks a free hosted open model, trying NVIDIA, then Groq, then Cerebras, and using whichever has a key. Any OpenAI-style service can be added by name in the settings.
+- Added: `panel` can ask the open seat too, once `TANDEM_OPEN_PANEL=1` is set. It is off by default because free tiers may use what they are sent.
+- Added: every provider that is asked and does not answer gets its own failed line in the ledger. One question still counts once toward the daily ceiling.
+- Added: API keys are sent only over https or to this machine, and are replaced with `<key>` in any error text.
+- Changed: the Grok and open-seat keys are now tested before a call, as the other seats' keys already were.
+- Changed: the streamed reader and the key lookup written for Grok are shared with the open seat. Grok's behaviour and messages are the same.
+- Not done: open-seat calls are not sent through Verified Work Record's recording channel. They are in tandem's signed ledger only.
+
 ## 2026/12/27
 
 - Changed: when the user asks for a review (code, project, business or plan), every seat now calls `review` as part of it, after its own pass and before answering. Rule text, session-start line, `review` tool description and the OpenCode fallback all say so.

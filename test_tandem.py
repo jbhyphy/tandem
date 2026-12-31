@@ -491,3 +491,220 @@ def test_grok_overall_limit_holds_on_a_stalled_line(monkeypatch):
     finally:
         srv.shutdown()
     assert time.time() - t0 < 5
+
+
+# ───────── the open seat: free hosted open models, tried in order ─────────
+
+_OPEN_NAMES = ("NVIDIA", "GROQ", "CEREBRAS")
+
+
+def _load_open(monkeypatch, tmp_path, **env):
+    """Load tandem with its own ledger, anchor and home folder, and no keys but the ones given.
+    Every setting is given a value, so nothing from this machine's tandem.local.json is used."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    base = {"HOME": str(home), "TANDEM_LEDGER_DIR": str(tmp_path / "ledger"),
+            "TANDEM_ANCHOR": str(tmp_path / "anchor.json"), "TANDEM_VWR_DIR": str(tmp_path / "no-vwr"),
+            "TANDEM_OPEN_PROVIDERS": "", "TANDEM_OPEN_PANEL": "0", "TANDEM_DAILY_CALLS": "40",
+            "TANDEM_OPEN_TIMEOUT": "20", "TANDEM_OPEN_IDLE": "5", "TANDEM_OPEN_RETRIES": "1",
+            "TANDEM_XAI_KEYCHAIN": "", "XAI_API_KEY": "", "GROK_API_KEY": ""}
+    for n in _OPEN_NAMES:
+        base.update({f"{n}_API_KEY": "", f"TANDEM_{n}_KEYCHAIN": "", f"TANDEM_OPEN_{n}_URL": "", f"TANDEM_OPEN_{n}_MODEL": ""})
+    base.update(env)
+    for k, v in base.items():
+        monkeypatch.setenv(k, v)
+    t = _load_tandem(monkeypatch)
+    monkeypatch.setattr(t.time, "sleep", lambda s: None)   # no pauses between retries
+    return t
+
+
+def _ledger(tmp_path):
+    f = tmp_path / "ledger" / "ledger.jsonl"
+    return [json.loads(l) for l in f.read_text().splitlines() if l.strip()] if f.exists() else []
+
+
+def _refused(text="bad key"):
+    return (401, [(0.0, json.dumps({"error": {"message": text}}).encode())])
+
+
+def _busy():
+    return (429, [(0.0, b'{"error":{"message":"slow down"}}')])
+
+
+def test_open_answers_from_the_first_provider(monkeypatch, tmp_path):
+    srv, base = _fake_xai_seq([(200, _answer("from nvidia"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-secret-1", TANDEM_OPEN_NVIDIA_URL=base)
+        t.ledger_ready()                              # as the server does before every call
+        text = t.ask_open({"prompt": "hi", "system": "be brief", "cwd": str(tmp_path)})
+    finally:
+        srv.shutdown()
+    assert text.startswith("from nvidia")
+    assert "answered by grok-test on NVIDIA.)" in text
+    assert srv.bodies[0]["model"] == "nvidia/nemotron-3-ultra-550b-a55b"
+    assert srv.bodies[0]["messages"][0] == {"role": "system", "content": "be brief"}
+    assert "reasoning_effort" not in srv.bodies[0]
+    (line,) = _ledger(tmp_path)
+    assert (line["tool"], line["provider"], line["status"], line["signer"]) == ("ask_open", "open-nvidia", "ok", "tandem-open")
+    assert line["providers_tried"] == 1 and line["model"] == "grok-test"
+    assert "nv-secret-1" not in json.dumps(line)
+    r = subprocess.run([sys.executable, TANDEM, "--verify"], capture_output=True, text=True)
+    assert "LEDGER OK" in r.stdout, r.stdout + r.stderr
+
+
+def test_open_falls_through_on_a_refused_key(monkeypatch, tmp_path):
+    # a bad key on the first provider says nothing about the second: it is tried, and both are written down
+    one, base1 = _fake_xai_seq([_refused()])
+    two, base2 = _fake_xai_seq([(200, _answer("from groq"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1",
+                       TANDEM_OPEN_NVIDIA_URL=base1, TANDEM_OPEN_GROQ_URL=base2)
+        text = t.ask_open({"prompt": "hi", "model": "special/one", "cwd": str(tmp_path)})
+    finally:
+        one.shutdown(); two.shutdown()
+    assert text.startswith("from groq")
+    assert "on Groq, after these did not answer: NVIDIA: NVIDIA error 401" in text
+    assert len(one.bodies) == 1                       # a refused request is not asked again
+    assert one.bodies[0]["model"] == "special/one"     # the caller's model goes to the first provider only
+    assert two.bodies[0]["model"] == "openai/gpt-oss-120b"
+    bad, good = _ledger(tmp_path)
+    assert (bad["provider"], bad["status"], bad["fell_through"]) == ("open-nvidia", "failed", True)
+    assert (good["provider"], good["status"], good["providers_tried"]) == ("open-groq", "ok", 2)
+
+
+def test_open_falls_through_after_a_busy_provider(monkeypatch, tmp_path):
+    one, base1 = _fake_xai_seq([_busy()])
+    two, base2 = _fake_xai_seq([(200, _answer("from cerebras"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", CEREBRAS_API_KEY="cb-1",
+                       TANDEM_OPEN_NVIDIA_URL=base1, TANDEM_OPEN_CEREBRAS_URL=base2)
+        text = t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        one.shutdown(); two.shutdown()
+    assert text.startswith("from cerebras")
+    assert len(one.bodies) == 2                       # one retry on the busy provider, then the next one
+    assert [l["status"] for l in _ledger(tmp_path)] == ["failed", "ok"]
+
+
+def test_open_reports_every_provider_and_hides_keys(monkeypatch, tmp_path):
+    # a service that echoes the key back must not get it into the error or the ledger
+    one, base1 = _fake_xai_seq([_refused("no such key nv-secret-9")])
+    two, base2 = _fake_xai_seq([_refused("no such key gq-secret-9")])
+    import pytest
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-secret-9", GROQ_API_KEY="gq-secret-9",
+                       TANDEM_OPEN_NVIDIA_URL=base1, TANDEM_OPEN_GROQ_URL=base2)
+        with pytest.raises(RuntimeError) as err:
+            t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        one.shutdown(); two.shutdown()
+    said = str(err.value)
+    assert "no open-model provider answered" in said and "NVIDIA:" in said and "Groq:" in said
+    lines = _ledger(tmp_path)
+    assert [l["status"] for l in lines] == ["failed", "failed"]
+    assert [l["fell_through"] for l in lines] == [True, False]
+    for secret in ("nv-secret-9", "gq-secret-9"):
+        assert secret not in said and secret not in json.dumps(lines)
+    assert "<key>" in said
+
+
+def test_open_without_a_key_says_what_to_do(monkeypatch, tmp_path):
+    import pytest
+    t = _load_open(monkeypatch, tmp_path)
+    assert t.open_providers() == []
+    with pytest.raises(RuntimeError, match="no open-model provider is set up"):
+        t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    assert "open" not in t.panel_members()
+
+
+def test_open_provider_argument_means_no_fallback(monkeypatch, tmp_path):
+    import pytest
+    one, base1 = _fake_xai_seq([(200, _answer("from nvidia"))])
+    two, base2 = _fake_xai_seq([_refused()])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1",
+                       TANDEM_OPEN_NVIDIA_URL=base1, TANDEM_OPEN_GROQ_URL=base2)
+        with pytest.raises(RuntimeError, match="no open-model provider answered"):
+            t.ask_open({"prompt": "hi", "provider": "groq", "cwd": str(tmp_path)})
+        with pytest.raises(RuntimeError, match="is not set up"):
+            t.ask_open({"prompt": "hi", "provider": "cerebras", "cwd": str(tmp_path)})
+    finally:
+        one.shutdown(); two.shutdown()
+    assert one.bodies == [] and len(two.bodies) == 1
+
+
+def test_open_joins_the_panel_only_when_switched_on(monkeypatch, tmp_path):
+    t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1")
+    assert [p["id"] for p in t.open_providers()] == ["nvidia"]
+    assert "open" not in t.panel_members()
+    t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", TANDEM_OPEN_PANEL="1")
+    assert "open" in t.panel_members()
+    t = _load_open(monkeypatch, tmp_path, TANDEM_OPEN_PANEL="1")       # switched on, but no key
+    assert "open" not in t.panel_members()
+    # it never reviews, debates or edits: it cannot read files
+    assert "open" not in t.CLOUD_SEATS and t.OTHER != "open" and t.REVISER != "open"
+
+
+def test_open_key_is_never_sent_over_plain_http(monkeypatch, tmp_path):
+    t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1",
+                   TANDEM_OPEN_NVIDIA_URL="http://example.com", TANDEM_OPEN_GROQ_URL="http://127.0.0.1.evil.example")
+    assert t.open_providers() == []
+    t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", TANDEM_OPEN_NVIDIA_URL="http://localhost:9/")
+    assert [p["url"] for p in t.open_providers()] == ["http://localhost:9"]
+
+
+def test_open_order_and_custom_provider(monkeypatch, tmp_path):
+    t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1", ACME_API_KEY="ac-1",
+                   TANDEM_OPEN_PROVIDERS="acme, groq,groq,bad name,nvidia",
+                   TANDEM_OPEN_ACME_URL="https://acme.example/api", TANDEM_OPEN_ACME_MODEL="acme-1",
+                   TANDEM_OPEN_GROQ_MODEL="other/model")
+    got = t.open_providers()
+    assert [(p["id"], p["model"]) for p in got] == [("acme", "acme-1"), ("groq", "other/model"),
+                                                    ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b")]
+
+
+def test_open_daily_cap_counts_questions_not_providers(monkeypatch, tmp_path):
+    import pytest
+    one, base1 = _fake_xai_seq([_refused()])
+    two, base2 = _fake_xai_seq([(200, _answer("ok"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1", TANDEM_DAILY_CALLS="2",
+                       TANDEM_OPEN_NVIDIA_URL=base1, TANDEM_OPEN_GROQ_URL=base2)
+        t.ask_open({"prompt": "one", "cwd": str(tmp_path)})     # two ledger lines, one question
+        t.ask_open({"prompt": "two", "cwd": str(tmp_path)})
+        with pytest.raises(RuntimeError, match="daily limit reached: 2 calls to open"):
+            t.ask_open({"prompt": "three", "cwd": str(tmp_path)})
+    finally:
+        one.shutdown(); two.shutdown()
+    assert len(two.bodies) == 2
+
+
+def test_open_tool_is_offered_and_blocked_when_nested(monkeypatch):
+    for host in ("claude", "agy", "grok", "cli"):
+        assert "ask_open" in _mcp_tools(host), host
+    t = _load_tandem(monkeypatch)
+    assert "ask_open" not in t.LOCAL_ONLY
+
+
+def test_service_that_refuses_the_token_count_is_asked_again(monkeypatch):
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(400, [(0.0, b'{"error":{"message":"unknown field stream_options"}}')]),
+                               (200, _answer("plain"))])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=False, sleep=_NO_SLEEP, who="NVIDIA", name="NVIDIA")
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "plain"
+    assert "stream_options" in srv.bodies[0] and "stream_options" not in srv.bodies[1]
+
+
+def test_open_seat_has_no_lighter_thinking_step(monkeypatch):
+    # think=False: slow thinking is waited for, never restarted with reasoning_effort
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(200, [(0.3, _thinking())] * 6 + _answer("slow but whole"))])
+    try:
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=False, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert data["choices"][0]["message"]["content"] == "slow but whole"
+    assert data["attempts"] == 1 and len(srv.bodies) == 1

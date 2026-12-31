@@ -30,4 +30,6 @@ If a seat hits its daily cap or fails, continue with the others and tell the use
 
 Always pass `cwd`. A missing or wrong folder files the call under the wrong project, or none.
 
+`ask_open` asks a free hosted open model (NVIDIA, Groq or Cerebras). It cannot read files and it is not private: send it nothing sensitive, and use the local Ollama seat for that.
+
 Tandem never downloads Ollama models. If `ollama list` is empty, report that and continue with the other seats.

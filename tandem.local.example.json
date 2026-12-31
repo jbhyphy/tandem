@@ -2,5 +2,7 @@
   "TANDEM_VWR_DIR": "/absolute/path/to/your/verified-work-record/checkout",
   "TANDEM_SCRATCH": "/Volumes/YourDrive/scratch",
   "TANDEM_ANCHOR": "/Volumes/YourDrive/tandem-state/anchor.json",
-  "TANDEM_XAI_KEYCHAIN": "your.keychain.service:account"
+  "TANDEM_XAI_KEYCHAIN": "your.keychain.service:account",
+  "TANDEM_NVIDIA_KEYCHAIN": "your.keychain.service:account",
+  "TANDEM_OPEN_PANEL": "1"
 }
