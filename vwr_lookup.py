@@ -97,11 +97,11 @@ def vwr_project(folder, vwr_dir, home):
             if not d or not isinstance(d, str):
                 continue
             if d.startswith("/"):
-                if not d.rstrip("/"):     # "/" would claim every folder on the machine
+                if os.path.normpath(d) == "/":     # the root, however it is written, would claim every folder
                     continue
                 for f in forms(d.rstrip("/"), home):
                     by_path.setdefault(f, slug)
-            elif d.rstrip("/"):
+            elif d.rstrip("/") and d.rstrip("/") != "-":   # "-" is the root in VWR's encoded form
                 by_code.setdefault(d.rstrip("/"), slug)
     for start in forms(folder, home):
         path = start

@@ -19,9 +19,10 @@ Later the same day:
 - Fixed: the session brief exits 1 with one line on stderr on any unexpected error, so a hook's fallback runs. Before, a traceback could leave a session with no brief and no reminder.
 - Fixed: the session brief no longer crashes on a `workspacePaths` that is not a list, or in a folder that has been deleted, and no longer briefs another folder when the client's own folder is missing.
 - Fixed: `session_brief.py grok` (a bare word) and `--host ""` are refused with exit 2. Before, they printed Claude's brief with exit 0.
-- Fixed: a long now-file is cut to fit, so it can no longer push the leads and the seat line out of the brief.
-- Fixed: a malformed Verified Work Record project list no longer raises, and a project whose folder is `/` no longer claims every folder.
-- Changed: a setting that should be a whole number and is not (`TANDEM_DAILY_CALLS`, `TANDEM_BURST_CALLS`) falls back to its default.
+- Fixed: a long now-file, or long profile text, is cut above the leads and the seat line, so they always stay in the brief.
+- Fixed: a malformed Verified Work Record project list no longer raises, and a project whose folder is the root (`/`, or `-` in the encoded form) no longer claims every folder.
+- Changed: a number setting that cannot be read no longer stops the server. It is said once on stderr. A mistyped ceiling is never read as no ceiling: `TANDEM_DAILY_CALLS` falls back to 40, a seat's own ceiling falls back to the shared one (or 40 when there is none), and the burst settings fall back to 30 and 600.
+- Changed: a call that tandem's own limits refuse leaves no ledger line, for every seat. Before, a refused Grok or open-seat call was written down as a failed call.
 - Changed: `test_ledger_verify` checks the verifier against a ledger it makes itself, not this machine's ledger.
 
 ## 2026/12/27

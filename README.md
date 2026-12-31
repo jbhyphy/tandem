@@ -143,7 +143,8 @@ The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCH
   - **The open seat:** the free tier's own refusal.
   - **Ollama:** local, no limit.
 - A burst guard stops agents that loop on each other: no more than 30 calls to one seat inside 10 minutes (`TANDEM_BURST_CALLS`, `TANDEM_BURST_SECONDS`). It is counted from the ledger, failed calls included, and clears by itself. It is not a quota.
-- You can still set a ceiling per day, for every cloud seat (`TANDEM_DAILY_CALLS`) or for one (`TANDEM_DAILY_CALLS_GROK` and so on). The seat's own setting wins.
+- You can still set a ceiling per day, for every cloud seat (`TANDEM_DAILY_CALLS`) or for one (`TANDEM_DAILY_CALLS_GROK` and so on). The seat's own setting wins. A ceiling that is set to something other than a whole number is not read as no ceiling: tandem says so on stderr and uses the shared ceiling, or 40.
+- A call refused by the burst guard or a ceiling leaves no line in the ledger.
 - The open seat sends its key only over https, or over plain http to this machine with no proxy in between. It refuses redirects, because a followed redirect would carry the key to an address nobody checked. It never sends a key that has a space, a line break or a non-ASCII character in it. If a provider echoes the key back, it is replaced with `<key>` in the answer, the error and the ledger line. These rules are the open seat's only: the Grok seat sends its key to `XAI_BASE_URL` as given.
 - `delegate_edit` only works inside a git repository and only ever writes to a separate worktree.
 - `local_search` skips files that look like secrets.

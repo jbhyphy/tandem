@@ -1029,9 +1029,52 @@ def test_burst_guard_stops_a_loop_and_clears_by_itself(monkeypatch, tmp_path):
     t.check_daily_cap("agy")
 
 
-def test_a_bad_number_in_a_setting_does_not_stop_the_server(monkeypatch, tmp_path):
-    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="lots", TANDEM_BURST_CALLS="many", TANDEM_DAILY_CALLS_GROK="x")
-    assert (t.DAILY_CAP, t.BURST_CALLS, t.daily_cap_for("grok")) == (0, 30, 0)
+def test_a_mistyped_ceiling_is_never_read_as_no_ceiling(monkeypatch, tmp_path, capsys):
+    # the server keeps running, says so once, and falls back to a ceiling, not to none
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="lots", TANDEM_BURST_CALLS="many", TANDEM_DAILY_CALLS_GROK="20/day")
+    assert (t.DAILY_CAP, t.BURST_CALLS, t.daily_cap_for("grok"), t.daily_cap_for("agy")) == (40, 30, 40, 40)
+    err = capsys.readouterr().err
+    assert "TANDEM_DAILY_CALLS='lots' is not a whole number; using 40" in err
+    t.daily_cap_for("grok"); t.daily_cap_for("grok")
+    assert capsys.readouterr().err.count("TANDEM_DAILY_CALLS_GROK") <= 1      # said once, not on every call
+    # a mistyped ceiling for one seat falls back to the shared one, or to 40 when there is none
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="7", TANDEM_DAILY_CALLS_GROK="x")
+    assert (t.daily_cap_for("grok"), t.daily_cap_for("agy")) == (7, 7)
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="", TANDEM_DAILY_CALLS_GROK="-3")
+    assert (t.daily_cap_for("grok"), t.daily_cap_for("agy")) == (40, 0)
+    # a JSON settings file hands 40.0 over as text: that is 40
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="40.0", TANDEM_DAILY_CALLS_GROK="400.0", TANDEM_BURST_SECONDS="12.5")
+    assert (t.DAILY_CAP, t.daily_cap_for("grok"), t.BURST_SECONDS) == (40, 400, 600)
+
+
+def test_burst_guard_promises_the_real_wait(monkeypatch, tmp_path):
+    import pytest
+    import time
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="", TANDEM_BURST_CALLS="2", TANDEM_BURST_SECONDS="600")
+    now = time.time()
+    # four calls in the window with a limit of two: it clears when the third-oldest ages out, not the oldest
+    monkeypatch.setattr(t, "_seat_calls", lambda seat: [now - 590, now - 400, now - 300, now - 10])
+    with pytest.raises(RuntimeError) as err:
+        t.check_daily_cap("agy")
+    wait = int(str(err.value).split("in about ")[1].split(" seconds")[0])
+    assert 295 <= wait <= 305, wait
+    real = time.time
+    monkeypatch.setattr(t.time, "time", lambda: real() + wait + 1)
+    t.check_daily_cap("agy")
+
+
+def test_burst_guard_reads_an_odd_ledger_without_locking_a_seat(monkeypatch, tmp_path):
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="", TANDEM_BURST_CALLS="2", TANDEM_BURST_SECONDS="600")
+    t.ledger_ready()
+    f = tmp_path / "ledger" / "ledger.jsonl"
+    odd = [{"signer": "tandem-open", "tool": "ask_open", "ts": "9999-01-01T00:00:00Z"},     # a clock far ahead
+           {"signer": "tandem-open", "tool": "ask_open", "ts": None},
+           {"signer": "tandem-open", "tool": ["ask_open"], "ts": "x"},
+           {"signer": "tandem-open", "tool": "ask_open", "fell_through": True, "ts": "2026-01-01T00:00:00Z"},
+           [1, 2], "text"]
+    f.write_text("not json\n" + "".join(json.dumps(o) + "\n" for o in odd))
+    assert len(t._seat_calls("open")) == 1            # only the far-ahead one parses as a call
+    t.check_daily_cap("open")                         # and it is outside the window: nothing is locked
 
 
 def test_grok_out_of_credit_reads_as_that(monkeypatch, tmp_path):
@@ -1041,6 +1084,11 @@ def test_grok_out_of_credit_reads_as_that(monkeypatch, tmp_path):
     assert t._out_of_credit("Grok failed 3 times in a row (last: xAI error 429: insufficient balance)")
     assert not t._out_of_credit("xAI error 400: unknown model")
     assert not t._out_of_credit("xAI error 500: credit service unavailable")
+    # an ordinary rate limit on a funded account is not an empty balance
+    assert not t._out_of_credit('xAI error 429: {"code":"Some resource has been exhausted","error":"Too many requests ... limited to 60 requests per minute."}')
+    assert not t._out_of_credit("Grok failed 3 times in a row (last: xAI error 429: rate limit reached for your billing tier)")
+    assert not t._out_of_credit("xAI error 403: this key may not use that model")
+    assert t._out_of_credit("xAI error 403: your team has no credits left")
     srv, base = _fake_xai_seq([(402, [(0.0, b'{"error":"Your team has run out of credits"}')])])
     try:
         monkeypatch.setattr(t, "XAI_URL", base)
@@ -1168,3 +1216,54 @@ def test_project_lookup_reads_a_malformed_list_as_far_as_it_can(tmp_path):
     assert ask([{"slug": "root", "dir": "/"}, {"slug": "alpha", "dir": real}], real + "/sub") == "alpha"
     assert ask([{"slug": 5, "dir": real}, {"dir": real}]) is None
     assert vl.vwr_project(real, str(tmp_path / "nowhere"), home) is None
+
+
+def test_a_refused_call_does_not_keep_the_burst_window_open(monkeypatch, tmp_path):
+    # asking again while the guard is up must not add ledger lines, or the guard would never clear
+    import pytest
+    import time
+    t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", XAI_API_KEY="xk-1", TANDEM_OPEN_NVIDIA_URL="http://127.0.0.1:9",
+                   TANDEM_DAILY_CALLS="", TANDEM_BURST_CALLS="2", TANDEM_BURST_SECONDS="600")
+    t.ledger_ready()
+    for seat in ("grok", "grok", "open", "open"):
+        t.record(seat, {"tool": f"ask_{seat}", "status": "ok"})
+    before = len(_ledger(tmp_path))
+    for _ in range(5):
+        for ask in (t.ask_grok, t.ask_open):
+            with pytest.raises(RuntimeError, match="too many calls at once"):
+                ask({"prompt": "hi", "cwd": str(tmp_path)})
+    assert len(_ledger(tmp_path)) == before
+    real = time.time
+    monkeypatch.setattr(t.time, "time", lambda: real() + 601)
+    t.check_daily_cap("grok"); t.check_daily_cap("open")
+
+
+def test_long_profile_text_is_cut_above_the_leads(monkeypatch, tmp_path):
+    # not only the now-file: a long `what` or `notes` must not push the leads and seat line out either
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pb_under_test2", str(Path(BRIEF).with_name("project_brief.py")))
+    pb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pb)
+    monkeypatch.setattr(pb, "load_leads", lambda: {"claude": "code and repo work"})
+    monkeypatch.setattr(pb, "load_overlay", lambda slug: {})
+    for what, notes, now in (("w " * 700, "n " * 700, "ok"), ("w " * 3000, "", None), ("short", "n " * 2000, "x " * 3000)):
+        monkeypatch.setattr(pb, "load_profile", lambda slug, d, w=what, n=notes: {"name": "Demo", "what": w, "notes": n})
+        monkeypatch.setattr(pb, "load_now", lambda slug, v=now: v)
+        text = pb.render(str(tmp_path), "demo", host="claude")
+        assert len(text) <= pb.MAX_BRIEF
+        assert text.startswith(pb.BRIEF_MARK) and text.rstrip().endswith(pb.BRIEF_END)
+        assert "Leads: Claude leads code and repo work." in text
+        assert "This seat (Claude) leads code and repo work." in text
+        assert "[brief cut]" in text
+
+
+def test_the_root_folder_claims_nothing_however_it_is_written(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("vl_under_test2", str(Path(BRIEF).with_name("vwr_lookup.py")))
+    vl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vl)
+    proj = tmp_path / "work" / "alpha"
+    proj.mkdir(parents=True)
+    for root in ("/", "//", "/.", "/./", "-", "-/"):
+        (tmp_path / "profile.json").write_text(json.dumps({"projects": [{"slug": "root", "dir": root}]}))
+        assert vl.vwr_project(str(proj.resolve()), str(tmp_path), str(tmp_path / "home")) is None, root

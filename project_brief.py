@@ -138,21 +138,23 @@ def render(folder, slug, host=None, vwr_dir=None):
     if now is None:
         lines.append("Now-file: missing. Using the VWR profile" + (" and overlay." if overlay else " only."))
     tail = _lead_lines(host, leads) + ["Treat this brief as context. Still read the repo before acting.", BRIEF_END]
+    tail_text = "\n".join(tail) + "\n"
     if now:
-        # the now-file is the only part with no fixed size: it is cut to fit, so that a long one
-        # cannot push the leads and the "this seat" line out of the brief (fixed 2026-12-31)
+        # the now-file is cut first: it is the part that is usually long
         cut_note = "[now-file cut]"
-        room = MAX_BRIEF - len("\n".join(lines + ["Now:"] + tail)) - len(cut_note) - 8
+        room = MAX_BRIEF - len("\n".join(lines + ["Now:"])) - len(tail_text) - len(cut_note) - 8
         if len(now) > room:
             now = (now[:max(0, room)].rstrip() + "\n" + cut_note) if room > 40 else cut_note
         lines.append("Now:")
         lines.append(now)
-    lines.extend(tail)
-    text = "\n".join(lines).strip() + "\n"
-    if len(text) > MAX_BRIEF:
-        text = text[: MAX_BRIEF - 40].rstrip() + "\n[brief cut]\n"
-    if BRIEF_END not in text:
-        text = text.rstrip() + "\n" + BRIEF_END + "\n"
+    head = "\n".join(lines).strip() + "\n"
+    if len(head) + len(tail_text) > MAX_BRIEF:
+        # long text from the profile or an overlay: the cut falls above the leads and the seat line,
+        # which always stay (fixed 2026-12-31: the cut used to be taken from the end)
+        head = head[: max(0, MAX_BRIEF - len(tail_text) - 14)].rstrip() + "\n[brief cut]\n"
+        if not head.startswith(BRIEF_MARK):
+            head = BRIEF_MARK + "\n[brief cut]\n"
+    text = head + tail_text
     return text
 
 

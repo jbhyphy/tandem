@@ -467,24 +467,39 @@ AGY_MODEL = os.environ.get("TANDEM_AGY_MODEL", "gemini-4-hydrogen-medium")
 #                               This is the guard against two agents looping on each other. 0: none.
 
 
-def _int_setting(name, default):
-    """A whole number from a setting. Anything else is the default: a typo must not stop the server."""
+_WARNED = set()
+
+
+def _int_setting(name, unset, bad):
+    """A whole number from a setting: `unset` when it is not set, `bad` when it is set to something
+    that is not a whole number (a typo must not stop the server, and is said once on stderr).
+    A number written as 40.0, as a JSON settings file may hand it over, is 40."""
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return unset
     try:
-        return max(0, int(str(os.environ.get(name, "")).strip() or default))
+        val = float(raw)
+        if val != val or val in (float("inf"), float("-inf")) or val != int(val) or val < 0:
+            raise ValueError(raw)
+        return int(val)
     except ValueError:
-        return default
+        if name not in _WARNED:
+            _WARNED.add(name)
+            sys.stderr.write(f"tandem: {name}={raw!r} is not a whole number; using {bad} instead\n")
+        return bad
 
 
-DAILY_CAP = _int_setting("TANDEM_DAILY_CALLS", 0)
-BURST_CALLS = _int_setting("TANDEM_BURST_CALLS", 30)
-BURST_SECONDS = _int_setting("TANDEM_BURST_SECONDS", 600)
+# A ceiling somebody tried to set and mistyped is never read as "no ceiling": the shared one falls
+# back to 40 (what it was before 2026-12-31), and a seat's own falls back to the shared one.
+DAILY_CAP = _int_setting("TANDEM_DAILY_CALLS", 0, 40)
+BURST_CALLS = _int_setting("TANDEM_BURST_CALLS", 30, 30)
+BURST_SECONDS = _int_setting("TANDEM_BURST_SECONDS", 600, 600)
 CAPPED_TOOLS = ("ask_agy", "ask_claude", "ask_grok", "ask_open")
 
 
 def daily_cap_for(signer):
     """The day's ceiling for one seat: its own setting if there is one, else the shared one. 0 is none."""
-    own = os.environ.get(f"TANDEM_DAILY_CALLS_{signer.upper()}", "").strip()
-    return _int_setting(f"TANDEM_DAILY_CALLS_{signer.upper()}", 0) if own else DAILY_CAP
+    return _int_setting(f"TANDEM_DAILY_CALLS_{signer.upper()}", DAILY_CAP, DAILY_CAP or 40)
 
 
 def _seat_calls(signer):
@@ -516,7 +531,9 @@ def check_daily_cap(signer):
     if BURST_CALLS and BURST_SECONDS:
         recent = [t for t in calls if now - BURST_SECONDS < t <= now + 5]
         if len(recent) >= BURST_CALLS:
-            wait = max(1, int(min(recent) + BURST_SECONDS - now) + 1)
+            # the guard clears when enough of these have aged out to bring the count under the limit
+            frees = sorted(recent)[len(recent) - BURST_CALLS]
+            wait = max(1, int(frees + BURST_SECONDS - now) + 1)
             raise RuntimeError(f"too many calls at once: {len(recent)} calls to {signer} in the last "
                                f"{BURST_SECONDS} seconds (limit {BURST_CALLS}). This guard stops agents that loop; "
                                f"it clears by itself in about {wait} seconds. Carry on without {signer} "
@@ -1013,9 +1030,13 @@ def _out_of_credit(message):
     """True when a refusal from xAI reads like an empty balance and not like a bad request.
     Written from xAI's documented wording; it has not been seen against a really empty account."""
     m = str(message).lower()
-    if not re.search(r"\bxai error (402|403|429)\b", m):
+    if re.search(r"\bxai error 402\b", m):          # 402 is "payment required": nothing else it can mean
+        return True
+    if not re.search(r"\bxai error (403|429)\b", m):
         return False
-    return re.search(r"credit|balance|billing|payment required|spending limit|exhausted|insufficient", m) is not None
+    if re.search(r"too many requests|rate.?limit|per (minute|second|hour|day)|requests? per", m):
+        return False                                 # a busy moment on a funded account: wait, do not top up
+    return re.search(r"credit|balance|billing|payment required|spending limit|insufficient funds", m) is not None
 
 
 def _vwr_xai_channel():
@@ -1064,8 +1085,10 @@ def ask_grok(args):
             "vwr": {"path": "grok cli transcript", "session": data.get("sessionId")},
         }, prompt=args["prompt"], response=text)
         return text
+    # a call tandem itself refuses is not written down as a failed call: a line here would count
+    # toward the burst guard, and an agent that kept asking would keep its own window open
+    check_daily_cap("grok")
     try:
-        check_daily_cap("grok")
         api_key = _xai_api_key()
         if not api_key:
             raise RuntimeError("XAI_API_KEY is not set. Export XAI_API_KEY in your environment (or VWR .env) to use ask_grok.")
@@ -1210,8 +1233,8 @@ def ask_open(args):
     folder = workdir_for(args.get("cwd"))
     project = vwr_project(folder)
     t_call = time.time()
+    check_daily_cap("open")                          # refused by tandem's own limits: no ledger line (see ask_grok)
     try:
-        check_daily_cap("open")
         providers = open_providers()
         want = str(args.get("provider") or "").strip().lower()
         if want:
