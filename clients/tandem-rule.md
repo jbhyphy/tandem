@@ -26,7 +26,7 @@ When you do call `panel`, pass the user's request plus the context the other mod
 
 Do not call your own model through tandem; you are already that seat.
 
-If a seat hits its daily cap or fails, continue with the others and tell the user.
+If a seat is refused (its allowance or credit is used up, or tandem's burst guard or a set ceiling stops it) or fails, continue with the others and tell the user.
 
 Always pass `cwd`. A missing or wrong folder files the call under the wrong project, or none.
 

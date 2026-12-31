@@ -137,12 +137,17 @@ def render(folder, slug, host=None, vwr_dir=None):
         lines.append("Identity: overlay applied.")
     if now is None:
         lines.append("Now-file: missing. Using the VWR profile" + (" and overlay." if overlay else " only."))
-    elif now:
+    tail = _lead_lines(host, leads) + ["Treat this brief as context. Still read the repo before acting.", BRIEF_END]
+    if now:
+        # the now-file is the only part with no fixed size: it is cut to fit, so that a long one
+        # cannot push the leads and the "this seat" line out of the brief (fixed 2026-12-31)
+        cut_note = "[now-file cut]"
+        room = MAX_BRIEF - len("\n".join(lines + ["Now:"] + tail)) - len(cut_note) - 8
+        if len(now) > room:
+            now = (now[:max(0, room)].rstrip() + "\n" + cut_note) if room > 40 else cut_note
         lines.append("Now:")
         lines.append(now)
-    lines.extend(_lead_lines(host, leads))
-    lines.append("Treat this brief as context. Still read the repo before acting.")
-    lines.append(BRIEF_END)
+    lines.extend(tail)
     text = "\n".join(lines).strip() + "\n"
     if len(text) > MAX_BRIEF:
         text = text[: MAX_BRIEF - 40].rstrip() + "\n[brief cut]\n"

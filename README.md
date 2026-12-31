@@ -4,7 +4,7 @@ One small MCP server that lets your AI coding agents ask each other.
 
 Claude Code, Antigravity (`agy`), Grok, a local Ollama model, a free hosted open model, and other MCP clients such as Codex, OpenCode and Gemini CLI each get the same set of tools: ask another model, put one question to all of them at once, get a cold review, debate a plan, or hand off a scoped edit. Every call that reaches a model is written to a hash-chained ledger and signed with a key that belongs to that model's seat, so there is a tamper-evident record of which model was asked, when, and for which project.
 
-It is three small Python files with no dependencies. It runs on the system Python (3.9 or later) on macOS and Linux, and needs OpenSSH's `ssh-keygen` (with `-Y` signing, OpenSSH 8.1 or later) for the ledger. Windows is not supported natively.
+It is four small Python files with no dependencies. It runs on the system Python (3.9 or later) on macOS and Linux, and needs OpenSSH's `ssh-keygen` (with `-Y` signing, OpenSSH 8.1 or later) for the ledger. Windows is not supported natively.
 
 ## Why
 
@@ -117,7 +117,7 @@ A review is for anything that ships, and for any review you ask for (code, proje
 
 ## The ledger
 
-Every call that reaches a model, answered or failed, is one line in `ledger/ledger.jsonl`. A call refused before it starts (the agent is not installed, or its daily ceiling is reached) may leave no line. Each line carries the hash of the line before it and a signature made with that model seat's own Ed25519 key (created on first use with `ssh-keygen`). Check the whole chain with:
+Every call that reaches a model, answered or failed, is one line in `ledger/ledger.jsonl`. A call refused before it starts (the agent is not installed, its allowance is used up, or one of tandem's own limits is reached) may leave no line. Each line carries the hash of the line before it and a signature made with that model seat's own Ed25519 key (created on first use with `ssh-keygen`). Check the whole chain with:
 
 ```sh
 python3 tandem_mcp.py --verify
@@ -136,7 +136,14 @@ The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCH
 
 - Cloud agents are called read-only. They can read files and answer. They cannot edit, run commands or send anything. The one exception is `delegate_edit`, where the other agent may write, and only inside its own worktree.
 - An agent that was itself called through tandem cannot call another cloud agent, so two agents cannot loop on each other.
-- Each cloud seat, the open seat included, has a daily call ceiling (40 by default), so a runaway agent cannot spend another one's plan. The local Ollama seat has no ceiling.
+- Tandem keeps no daily count of calls unless you set one. Changed 2026-12-31: before, every cloud seat stopped at 40 calls a day, which refused calls while the plan behind the seat still had room. A seat now stops at the real limit of what is already paid for:
+  - **Antigravity:** its own allowance, which tandem reads before each call. At zero the call is refused. If the allowance cannot be read, the call goes ahead and Antigravity decides.
+  - **Claude Code:** the plan it is signed in to. Tandem cannot see that plan. If paid extra usage is switched on for the account, set `TANDEM_DAILY_CALLS_CLAUDE`.
+  - **Grok:** the prepaid credit behind the xAI key. Every call is paid per token. If automatic top-up is switched on in the xAI console, nothing stops the spending, so set `TANDEM_DAILY_CALLS_GROK`. When the credit runs out, the error says so.
+  - **The open seat:** the free tier's own refusal.
+  - **Ollama:** local, no limit.
+- A burst guard stops agents that loop on each other: no more than 30 calls to one seat inside 10 minutes (`TANDEM_BURST_CALLS`, `TANDEM_BURST_SECONDS`). It is counted from the ledger, failed calls included, and clears by itself. It is not a quota.
+- You can still set a ceiling per day, for every cloud seat (`TANDEM_DAILY_CALLS`) or for one (`TANDEM_DAILY_CALLS_GROK` and so on). The seat's own setting wins.
 - The open seat sends its key only over https, or over plain http to this machine with no proxy in between. It refuses redirects, because a followed redirect would carry the key to an address nobody checked. It never sends a key that has a space, a line break or a non-ASCII character in it. If a provider echoes the key back, it is replaced with `<key>` in the answer, the error and the ledger line. These rules are the open seat's only: the Grok seat sends its key to `XAI_BASE_URL` as given.
 - `delegate_edit` only works inside a git repository and only ever writes to a separate worktree.
 - `local_search` skips files that look like secrets.
@@ -159,7 +166,7 @@ Added 2026-12-31. `ask_open` asks a free hosted open model, so a panel can hear 
 
 1. **Providers are tried in order.** NVIDIA, then Groq, then Cerebras. A provider is used only when its key is found: in the environment, in the Verified Work Record `.env`, in `~/.env`, or in the macOS Keychain items named in `TANDEM_<NAME>_KEYCHAIN`.
 2. **Any failure moves on to the next provider.** A busy or silent provider is tried once more first. A refused request (bad key, unknown model) is not tried again on that provider, but the next provider is still asked, because its key and model are its own.
-3. **Every provider that was asked is written down.** Each one that did not answer gets its own failed line in the ledger. Those lines are marked `fell_through` and do not count toward the daily ceiling, so one question counts once. If such a line cannot be written, no further provider is asked.
+3. **Every provider that was asked is written down.** Each one that did not answer gets its own failed line in the ledger. Those lines are marked `fell_through` and do not count toward the burst guard or a daily ceiling, so one question counts once. If such a line cannot be written, no further provider is asked.
 4. **The answer says who gave it.** It ends with a note naming the model and the provider, and any provider that failed first.
 5. **It never reviews, debates or edits.** It cannot read files, so `review`, `plan_debate` and `delegate_edit` never use it.
 
@@ -175,7 +182,10 @@ Set these in the environment, or in a `tandem.local.json` file beside the script
 
 | Name | Default | Meaning |
 |---|---|---|
-| `TANDEM_DAILY_CALLS` | `40` | Calls allowed per cloud seat per day |
+| `TANDEM_DAILY_CALLS` | `0` (none) | A ceiling on calls per cloud seat per day. Unset or `0` means no ceiling |
+| `TANDEM_DAILY_CALLS_<SEAT>` | (unset) | A ceiling per day for one seat: `AGY`, `CLAUDE`, `GROK` or `OPEN`. Wins over the one above, `0` included |
+| `TANDEM_BURST_CALLS` | `30` | Most calls one cloud seat may get inside `TANDEM_BURST_SECONDS`. `0` switches the guard off |
+| `TANDEM_BURST_SECONDS` | `600` | The length of that window, in seconds |
 | `TANDEM_TIMEOUT` | `300` | Seconds to wait for one agent |
 | `TANDEM_GROK_TIMEOUT` | `900` | Most seconds one `ask_grok` call over HTTP may take in all, every attempt included |
 | `TANDEM_GROK_THINK` | `360` | Seconds of full thinking with no answer text before Grok is asked again with lighter thinking |

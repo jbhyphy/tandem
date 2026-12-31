@@ -21,6 +21,7 @@ Each seat call is prefixed with a short project brief for that call's folder.
 Print one with:  tandem_mcp.py --brief [folder]
 """
 import array
+import calendar
 import fcntl
 import hashlib
 import http.client
@@ -45,6 +46,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import project_brief
+import vwr_lookup
 
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -191,83 +193,19 @@ def workdir_for(cwd):
 
 def _shortcuts():
     """Links in ~/code that point at real folders elsewhere (say, on an external drive): real path -> link."""
-    out, base = {}, os.path.join(HOME, "code")
-    try:
-        for name in os.listdir(base):
-            link = os.path.join(base, name)
-            if os.path.islink(link):
-                out[os.path.realpath(link)] = link
-    except Exception:
-        pass
-    return out
+    return vwr_lookup.shortcuts(HOME)
 
 
 def _forms(path):
-    """Every name one folder goes by: as typed, as it really is on disk, and through a ~/code link.
-    VWR may know a project by its ~/code link or by its real path."""
-    out = [os.path.abspath(path)]
-    try:
-        real = os.path.realpath(path)
-        if real not in out:
-            out.append(real)
-        for target, link in _shortcuts().items():
-            if real == target or real.startswith(target + os.sep):
-                alias = link + real[len(target):]
-                if alias not in out:
-                    out.append(alias)
-    except Exception:
-        pass
-    return out
+    """Every name one folder goes by: as typed, as it really is on disk, and through a ~/code link."""
+    return vwr_lookup.forms(path, HOME)
 
 
 def vwr_project(folder):
     """The VWR project slug that owns this folder, read from VWR's own project list.
-    None when no project claims it: unknown is reported as unknown, never guessed."""
-    try:
-        projects = json.load(open(os.path.join(VWR_DIR, "profile.json")))["projects"]
-    except Exception:
-        return None
-    by_path, by_code, catch_all = {}, {}, None
-    home_code = re.sub(r"[^A-Za-z0-9]", "-", HOME)
-    for pr in projects:
-        slug = pr.get("slug")
-        if not slug:
-            continue
-        if pr.get("outOfScope"):          # not a project; only the home-folder catch-all is used, below
-            if pr.get("dir") == home_code:
-                catch_all = slug
-            continue
-        d0 = pr.get("dir") or ""
-        dirs = []
-        if pr.get("codeDir"):
-            dirs.append(pr.get("codeDir"))
-        for extra in list(pr.get("codeDirs") or []) + list(pr.get("extraDirs") or []):
-            if extra:
-                dirs.append(extra)
-        if not (pr.get("sessionFile") and str(d0).endswith(".jsonl")):
-            dirs.append(d0)
-        for d in dirs:
-            if not d:
-                continue
-            if d.startswith("/"):
-                for f in _forms(d.rstrip("/")):
-                    by_path.setdefault(f, slug)
-            else:
-                by_code.setdefault(d.rstrip("/"), slug)
-    for start in _forms(folder):
-        path = start
-        while True:
-            if path in by_path:
-                return by_path[path]
-            if re.sub(r"[^A-Za-z0-9]", "-", path) in by_code:
-                return by_code[re.sub(r"[^A-Za-z0-9]", "-", path)]
-            parent = os.path.dirname(path)
-            if parent == path:
-                break
-            path = parent
-    if catch_all and HOME in _forms(folder):
-        return catch_all                  # work done from the home folder itself, as VWR files it
-    return None
+    None when no project claims it: unknown is reported as unknown, never guessed.
+    The work is done in vwr_lookup.py, which the session brief uses without loading this server."""
+    return vwr_lookup.vwr_project(folder, VWR_DIR, HOME)
 
 
 def http_json(url, body=None, timeout=10, headers=None):
@@ -517,28 +455,86 @@ def run_cli(argv, cwd, stdin_text=None):
 
 
 AGY_MODEL = os.environ.get("TANDEM_AGY_MODEL", "gemini-4-hydrogen-medium")
-DAILY_CAP = int(os.environ.get("TANDEM_DAILY_CALLS", "40"))
+# Changed 2026-12-31: tandem no longer counts calls per day unless you ask it to. The stop for a
+# seat is the real limit of what is already paid for: Antigravity's own allowance (checked before
+# each call), the plan behind Claude Code, the prepaid credit behind the xAI key, a free tier's own
+# refusal. A shared counter of 40 a day refused calls while every one of those had room left.
+#   TANDEM_DAILY_CALLS          a ceiling per day for every cloud seat. 0 or unset: none.
+#   TANDEM_DAILY_CALLS_<SEAT>   a ceiling for one seat (AGY, CLAUDE, GROK, OPEN), which wins over
+#                               the one above. Use it for a seat whose next call can cost new
+#                               money, such as an API key with automatic top-up switched on.
+#   TANDEM_BURST_CALLS          the most calls one seat may get inside TANDEM_BURST_SECONDS.
+#                               This is the guard against two agents looping on each other. 0: none.
 
 
-def check_daily_cap(signer):
-    """Stop a runaway agent from burning the other one's plan: a ceiling on calls per seat per day."""
-    today, used = time.strftime("%Y-%m-%d", time.gmtime()), 0
+def _int_setting(name, default):
+    """A whole number from a setting. Anything else is the default: a typo must not stop the server."""
+    try:
+        return max(0, int(str(os.environ.get(name, "")).strip() or default))
+    except ValueError:
+        return default
+
+
+DAILY_CAP = _int_setting("TANDEM_DAILY_CALLS", 0)
+BURST_CALLS = _int_setting("TANDEM_BURST_CALLS", 30)
+BURST_SECONDS = _int_setting("TANDEM_BURST_SECONDS", 600)
+CAPPED_TOOLS = ("ask_agy", "ask_claude", "ask_grok", "ask_open")
+
+
+def daily_cap_for(signer):
+    """The day's ceiling for one seat: its own setting if there is one, else the shared one. 0 is none."""
+    own = os.environ.get(f"TANDEM_DAILY_CALLS_{signer.upper()}", "").strip()
+    return _int_setting(f"TANDEM_DAILY_CALLS_{signer.upper()}", 0) if own else DAILY_CAP
+
+
+def _seat_calls(signer):
+    """When each of this seat's calls was made, from the ledger (seconds since 1970, oldest first).
+    A provider the open seat passed over on its way to an answer is not a call of its own."""
+    out = []
     for line in ledger_lines():
         try:
             e = json.loads(line)
         except Exception:
             continue
-        if e.get("signer") == f"tandem-{signer}" and e.get("tool") in ("ask_agy", "ask_claude", "ask_grok", "ask_open") \
-                and str(e.get("ts", "")).startswith(today) \
-                and not (e.get("tool") == "ask_open" and e.get("fell_through") is True):
-            used += 1
-    if used >= DAILY_CAP:
-        raise RuntimeError(f"daily limit reached: {used} calls to {signer} today (limit {DAILY_CAP}). "
-                           "Carry on without it and tell the user. The limit resets at midnight UTC.")
+        if not isinstance(e, dict) or e.get("signer") != f"tandem-{signer}" or e.get("tool") not in CAPPED_TOOLS:
+            continue
+        if e.get("tool") == "ask_open" and e.get("fell_through") is True:
+            continue
+        try:
+            out.append(calendar.timegm(time.strptime(str(e.get("ts")), "%Y-%m-%dT%H:%M:%SZ")))
+        except ValueError:
+            continue
+    return out
+
+
+def check_daily_cap(signer):
+    """The two limits tandem itself keeps on a cloud seat, both read from the ledger.
+    - A burst guard: no more than BURST_CALLS calls inside BURST_SECONDS, so agents that loop on
+      each other are stopped within minutes. It is not a quota: it clears by itself.
+    - A ceiling per day, only when one is set (TANDEM_DAILY_CALLS, or TANDEM_DAILY_CALLS_<SEAT>)."""
+    calls, now = _seat_calls(signer), time.time()
+    if BURST_CALLS and BURST_SECONDS:
+        recent = [t for t in calls if now - BURST_SECONDS < t <= now + 5]
+        if len(recent) >= BURST_CALLS:
+            wait = max(1, int(min(recent) + BURST_SECONDS - now) + 1)
+            raise RuntimeError(f"too many calls at once: {len(recent)} calls to {signer} in the last "
+                               f"{BURST_SECONDS} seconds (limit {BURST_CALLS}). This guard stops agents that loop; "
+                               f"it clears by itself in about {wait} seconds. Carry on without {signer} "
+                               "for now and tell the user.")
+    cap = daily_cap_for(signer)
+    if cap:
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        used = sum(1 for t in calls if time.strftime("%Y-%m-%d", time.gmtime(t)) == today)
+        if used >= cap:
+            raise RuntimeError(f"daily limit reached: {used} calls to {signer} today (limit {cap}). "
+                               "Carry on without it and tell the user. The limit resets at midnight UTC.")
 
 
 def check_agy_quota(exe):
-    """Ask agy how much of the weekly allowance is left (costs no tokens). Refuse early when it is gone."""
+    """Ask agy how much of the weekly allowance is left (costs no tokens). Refuse early when it is gone.
+    This is the stop for the Antigravity seat: tandem keeps no count of its own for it. When the
+    allowance cannot be read (agy too old, not signed in, a changed answer shape) the call goes
+    ahead and Antigravity itself decides: it refuses a call it has no allowance for."""
     try:
         out = _run([exe, "usage", "--json"], capture_output=True, text=True, timeout=20,
                              stdin=subprocess.DEVNULL).stdout
@@ -1013,6 +1009,15 @@ def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=
         sleep(min(2 * in_a_row * in_a_row, max(0, total - (time.time() - t0))))
 
 
+def _out_of_credit(message):
+    """True when a refusal from xAI reads like an empty balance and not like a bad request.
+    Written from xAI's documented wording; it has not been seen against a really empty account."""
+    m = str(message).lower()
+    if not re.search(r"\bxai error (402|403|429)\b", m):
+        return False
+    return re.search(r"credit|balance|billing|payment required|spending limit|exhausted|insufficient", m) is not None
+
+
 def _vwr_xai_channel():
     """True when VWR channel is running and xai is registered in providers.json."""
     try:
@@ -1100,6 +1105,9 @@ def ask_grok(args):
             text += f"\n\n(Note from tandem: {data['cut']} The text above is incomplete.)"
     except Exception as e:
         failed("grok", "ask_grok", "xai-grok", args, folder, t0, e)
+        if _out_of_credit(str(e)):
+            raise RuntimeError("Grok's prepaid xAI credit looks used up, so xAI refused the call. Carry on "
+                               f"without Grok and tell the user: the balance is topped up in the xAI console. ({e})")
         raise
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     record("grok", {

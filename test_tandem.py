@@ -100,6 +100,7 @@ def test_unreadable_local_settings_exit_2(tmp_path):
     script = tmp_path / "tandem_mcp.py"
     script.write_text(Path(TANDEM).read_text())
     (tmp_path / "project_brief.py").write_text(Path(TANDEM).with_name("project_brief.py").read_text())
+    (tmp_path / "vwr_lookup.py").write_text(Path(TANDEM).with_name("vwr_lookup.py").read_text())
     (tmp_path / "tandem.local.json").write_text("{not json")
     r = subprocess.run([sys.executable, str(script), "--host", "grok"], capture_output=True, text=True)
     assert r.returncode == 2
@@ -110,6 +111,7 @@ def test_scratch_without_anchor_exit_2(tmp_path):
     script = tmp_path / "tandem_mcp.py"
     script.write_text(Path(TANDEM).read_text())
     (tmp_path / "project_brief.py").write_text(Path(TANDEM).with_name("project_brief.py").read_text())
+    (tmp_path / "vwr_lookup.py").write_text(Path(TANDEM).with_name("vwr_lookup.py").read_text())
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     (tmp_path / "tandem.local.json").write_text(json.dumps({"TANDEM_SCRATCH": str(scratch)}))
@@ -122,6 +124,7 @@ def test_relative_anchor_exit_2(tmp_path):
     script = tmp_path / "tandem_mcp.py"
     script.write_text(Path(TANDEM).read_text())
     (tmp_path / "project_brief.py").write_text(Path(TANDEM).with_name("project_brief.py").read_text())
+    (tmp_path / "vwr_lookup.py").write_text(Path(TANDEM).with_name("vwr_lookup.py").read_text())
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     (tmp_path / "tandem.local.json").write_text(json.dumps({
@@ -133,10 +136,26 @@ def test_relative_anchor_exit_2(tmp_path):
     assert "absolute path" in r.stderr
 
 
-def test_ledger_verify():
+def test_ledger_verify(monkeypatch, tmp_path):
+    # Changed 2026-12-31: this checks the verifier against a ledger made here, not this machine's own
+    # ledger. The old form was red for good on any machine whose ledger history had a flagged line,
+    # which said nothing about the code. The real ledger is still checked by `tandem_mcp.py --verify`.
+    t = _load_open(monkeypatch, tmp_path)
+    t.ledger_ready()
+    for seat in ("agy", "claude", "grok", "open", "ollama"):
+        assert t.record(seat, {"tool": f"ask_{seat}", "status": "ok"}, prompt="p", response="r")
     r = subprocess.run([sys.executable, TANDEM, "--verify"], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "LEDGER OK" in r.stdout
+    assert "LEDGER OK" in r.stdout and "tandem-open: 1 verified, 0 failed" in r.stdout
+    # a changed line, and a line removed from the end, are both caught
+    f = tmp_path / "ledger" / "ledger.jsonl"
+    whole = f.read_text()
+    f.write_text(whole.replace('"status": "ok"', '"status": "no"', 1))
+    r = subprocess.run([sys.executable, TANDEM, "--verify"], capture_output=True, text=True)
+    assert r.returncode == 1 and "content changed" in r.stdout
+    f.write_text("".join(whole.splitlines(keepends=True)[:-1]))
+    r = subprocess.run([sys.executable, TANDEM, "--verify"], capture_output=True, text=True)
+    assert r.returncode == 1 and "anchor mismatch" in r.stdout
 
 
 def _mcp_tools_argv(extra):
@@ -507,6 +526,8 @@ def _load_open(monkeypatch, tmp_path, **env):
     base = {"HOME": str(home), "TANDEM_LEDGER_DIR": str(tmp_path / "ledger"),
             "TANDEM_ANCHOR": str(tmp_path / "anchor.json"), "TANDEM_VWR_DIR": str(tmp_path / "no-vwr"),
             "TANDEM_OPEN_PROVIDERS": "", "TANDEM_OPEN_PANEL": "0", "TANDEM_DAILY_CALLS": "40",
+            "TANDEM_DAILY_CALLS_AGY": "", "TANDEM_DAILY_CALLS_CLAUDE": "", "TANDEM_DAILY_CALLS_GROK": "",
+            "TANDEM_DAILY_CALLS_OPEN": "", "TANDEM_BURST_CALLS": "", "TANDEM_BURST_SECONDS": "",
             "TANDEM_OPEN_TIMEOUT": "20", "TANDEM_OPEN_IDLE": "5", "TANDEM_OPEN_RETRIES": "1",
             "TANDEM_XAI_KEYCHAIN": "", "XAI_API_KEY": "", "GROK_API_KEY": ""}
     for n in _OPEN_NAMES:
@@ -962,3 +983,188 @@ def test_panel_runs_the_open_seat_beside_the_others_and_the_ledger_verifies(monk
     assert all(l["purpose"] == "panel" for l in lines)
     r = subprocess.run([sys.executable, TANDEM, "--verify"], capture_output=True, text=True)
     assert "LEDGER OK" in r.stdout, r.stdout + r.stderr
+
+
+# ───────── no daily count unless asked for; a burst guard instead (2026-12-31) ─────────
+
+def test_no_daily_ceiling_unless_one_is_set(monkeypatch, tmp_path):
+    # 60 calls in one day, spread out: nothing is refused when no ceiling is set
+    import time
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="", TANDEM_BURST_CALLS="0")
+    assert t.DAILY_CAP == 0 and t.daily_cap_for("agy") == 0
+    monkeypatch.setattr(t, "_seat_calls", lambda seat: [time.time() - 60 * n for n in range(60)])
+    for seat in ("agy", "claude", "grok", "open"):
+        t.check_daily_cap(seat)
+
+
+def test_a_ceiling_for_one_seat_leaves_the_others_alone(monkeypatch, tmp_path):
+    import pytest
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="", TANDEM_DAILY_CALLS_GROK="2", TANDEM_BURST_CALLS="0")
+    t.ledger_ready()
+    for seat in ("grok", "grok", "agy", "agy", "agy"):
+        t.record(seat, {"tool": f"ask_{seat}", "status": "ok"})
+    with pytest.raises(RuntimeError, match="daily limit reached: 2 calls to grok today \\(limit 2\\)"):
+        t.check_daily_cap("grok")
+    t.check_daily_cap("agy")
+    assert (t.daily_cap_for("grok"), t.daily_cap_for("agy")) == (2, 0)
+    # a seat's own setting wins over the shared one, in both directions
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="1", TANDEM_DAILY_CALLS_AGY="0", TANDEM_BURST_CALLS="0")
+    assert (t.daily_cap_for("agy"), t.daily_cap_for("claude")) == (0, 1)
+    t.check_daily_cap("agy")
+
+
+def test_burst_guard_stops_a_loop_and_clears_by_itself(monkeypatch, tmp_path):
+    import pytest
+    import time
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="", TANDEM_BURST_CALLS="3", TANDEM_BURST_SECONDS="600")
+    t.ledger_ready()
+    for _ in range(3):
+        t.record("agy", {"tool": "ask_agy", "status": "failed"})     # failed calls count: a loop of failures is a loop
+    t.record("agy", {"tool": "local_search", "status": "ok"})       # not a model call to a cloud seat
+    with pytest.raises(RuntimeError, match="too many calls at once: 3 calls to agy in the last 600 seconds"):
+        t.check_daily_cap("agy")
+    t.check_daily_cap("grok")                                       # another seat is not held back
+    real = time.time
+    monkeypatch.setattr(t.time, "time", lambda: real() + 601)       # ten minutes on: the guard has cleared
+    t.check_daily_cap("agy")
+
+
+def test_a_bad_number_in_a_setting_does_not_stop_the_server(monkeypatch, tmp_path):
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="lots", TANDEM_BURST_CALLS="many", TANDEM_DAILY_CALLS_GROK="x")
+    assert (t.DAILY_CAP, t.BURST_CALLS, t.daily_cap_for("grok")) == (0, 30, 0)
+
+
+def test_grok_out_of_credit_reads_as_that(monkeypatch, tmp_path):
+    import pytest
+    t = _load_open(monkeypatch, tmp_path, XAI_API_KEY="xk-1", TANDEM_VWR_DIR=str(tmp_path / "no-vwr"))
+    assert t._out_of_credit("xAI error 402: Your team has run out of credits")
+    assert t._out_of_credit("Grok failed 3 times in a row (last: xAI error 429: insufficient balance)")
+    assert not t._out_of_credit("xAI error 400: unknown model")
+    assert not t._out_of_credit("xAI error 500: credit service unavailable")
+    srv, base = _fake_xai_seq([(402, [(0.0, b'{"error":"Your team has run out of credits"}')])])
+    try:
+        monkeypatch.setattr(t, "XAI_URL", base)
+        monkeypatch.setattr(t, "_vwr_xai_channel", lambda: False)
+        with pytest.raises(RuntimeError, match="prepaid xAI credit looks used up"):
+            t.ask_grok({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        srv.shutdown()
+    (line,) = _ledger(tmp_path)
+    assert line["status"] == "failed" and "402" in line["error"]
+
+
+# ───────── the session brief: seven findings from the 2026-12-27 review ─────────
+
+def _brief(args, stdin="", env=None, cwd=None):
+    import os
+    e = dict(os.environ)
+    e.update(env or {})
+    return subprocess.run([sys.executable, BRIEF, *args], input=stdin, capture_output=True, text=True, env=e, cwd=cwd)
+
+
+def test_brief_does_not_need_the_servers_start_up_checks(tmp_path):
+    # 1. a missing scratch disk or a malformed timeout stops the server, not the brief
+    r = _brief([], env={"TANDEM_SCRATCH": str(tmp_path / "unplugged"), "TANDEM_ANCHOR": str(tmp_path / "a.json"),
+                        "TANDEM_TIMEOUT": "abc", "TANDEM_GROK_TIMEOUT": "abc"})
+    assert r.returncode == 0, r.stderr
+    assert "## Project brief" in r.stdout and "Tandem is tiered" in r.stdout
+    assert not (tmp_path / "unplugged").exists()
+    assert "tandem_mcp" not in Path(BRIEF).read_text().split('"""', 2)[2]
+
+
+def test_brief_turns_an_unexpected_error_into_exit_1(tmp_path):
+    # 2. a traceback used to slip past callers that only watch the exit code
+    copy = tmp_path / "session_brief.py"
+    copy.write_text(Path(BRIEF).read_text())
+    (tmp_path / "vwr_lookup.py").write_text(Path(BRIEF).with_name("vwr_lookup.py").read_text())
+    (tmp_path / "project_brief.py").write_text("def render(*a, **k):\n    raise KeyError('boom')\n")
+    r = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True)
+    assert r.returncode == 1
+    assert "no brief (KeyError" in r.stderr and "Traceback" not in r.stderr
+    (tmp_path / "project_brief.py").unlink()            # a missing file is an error like any other
+    r = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True)
+    assert r.returncode == 1 and "no brief (" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_brief_survives_an_odd_workspace_list(tmp_path):
+    # 3. a dict raised KeyError; a bare string was read letter by letter and briefed "/"
+    here = str(Path(BRIEF).parent)
+    for payload in ('{"workspacePaths":{"0":"/tmp"}}', '{"workspacePaths":"/nope"}', '{"workspacePaths":[7]}', '[1]', 'x'):
+        r = _brief(["--codex"], stdin=payload, cwd=here)
+        assert r.returncode == 0, (payload, r.stderr)
+        assert "`/`" not in r.stdout, payload
+        assert f"`{here}`" in r.stdout, payload         # it fell back to the folder it runs in
+
+
+def test_brief_in_a_deleted_folder_uses_home(tmp_path):
+    # 4. a session started in a worktree that has since been removed
+    import os
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    code = ("import os, sys, runpy\n"
+            f"os.chdir({str(gone)!r}); os.rmdir({str(gone)!r})\n"
+            f"sys.argv = [{BRIEF!r}]\n"
+            f"runpy.run_path({BRIEF!r}, run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       env=dict(os.environ, HOME=str(tmp_path)))
+    assert r.returncode == 0, r.stderr
+    assert "## Project brief" in r.stdout and f"`{tmp_path}`" in r.stdout
+
+
+def test_brief_rejects_a_bare_word_and_an_empty_host():
+    # 5. `session_brief.py grok` used to print Claude's plain brief with exit 0
+    for args in (["grok"], ["--grok", "extra"], ["--host", ""], ["--host", " "], ["--host= "]):
+        r = _brief(args)
+        assert r.returncode == 2, args
+        assert r.stdout == "", args
+    assert "did you mean --host grok" in _brief(["grok"]).stderr
+
+
+def test_brief_does_not_swap_a_missing_folder_for_another(tmp_path):
+    # 6. the client's folder is not there (an unmounted disk): say so, do not brief the process folder
+    missing = str(tmp_path / "not-mounted" / "project")
+    r = _brief(["--codex"], stdin=json.dumps({"cwd": missing}), cwd=str(Path(BRIEF).parent))
+    assert r.returncode == 0, r.stderr
+    assert f"No VWR project claims this folder (`{missing}`)" in r.stdout
+    assert str(Path(BRIEF).parent) not in r.stdout
+
+
+def test_a_long_now_file_keeps_the_leads_and_seat_lines(monkeypatch, tmp_path):
+    # 7. the cut used to fall after the lead lines were added, so a long now-file pushed them out
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pb_under_test", str(Path(BRIEF).with_name("project_brief.py")))
+    pb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pb)
+    monkeypatch.setattr(pb, "load_leads", lambda: {"claude": "code and repo work", "grok": "copy"})
+    monkeypatch.setattr(pb, "load_overlay", lambda slug: {})
+    monkeypatch.setattr(pb, "load_profile", lambda slug, d: {"name": "Demo", "what": "a thing"})
+    for size in (10, 2000, 9000):
+        monkeypatch.setattr(pb, "load_now", lambda slug, n=size: "word " * n)
+        text = pb.render(str(tmp_path), "demo", host="claude")
+        assert len(text) <= pb.MAX_BRIEF, size
+        assert "Leads: Claude leads code and repo work." in text, size
+        assert "This seat (Claude) leads code and repo work." in text, size
+        assert text.rstrip().endswith(pb.BRIEF_END), size
+        assert ("[now-file cut]" in text) == (size > 400), size
+        assert "[brief cut]" not in text, size
+
+
+def test_project_lookup_reads_a_malformed_list_as_far_as_it_can(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("vl_under_test", str(Path(BRIEF).with_name("vwr_lookup.py")))
+    vl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vl)
+    home, proj = str(tmp_path / "home"), tmp_path / "work" / "alpha"
+    proj.mkdir(parents=True)
+    real = str(proj.resolve())
+
+    def ask(projects, folder=real):
+        (tmp_path / "profile.json").write_text(json.dumps({"projects": projects}))
+        return vl.vwr_project(folder, str(tmp_path), home)
+    assert ask(None) is None
+    assert ask({"slug": "x"}) is None
+    assert ask(["text", 7, None, {"slug": "alpha", "codeDir": real, "codeDirs": "oops"}]) == "alpha"
+    assert ask([{"slug": "root", "dir": "/"}]) is None             # "/" must not claim every folder
+    assert ask([{"slug": "root", "dir": "/"}, {"slug": "alpha", "dir": real}], real + "/sub") == "alpha"
+    assert ask([{"slug": 5, "dir": real}, {"dir": real}]) is None
+    assert vl.vwr_project(real, str(tmp_path / "nowhere"), home) is None
