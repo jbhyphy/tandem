@@ -693,7 +693,8 @@ def test_service_that_refuses_the_token_count_is_asked_again(monkeypatch):
     srv, base = _fake_xai_seq([(400, [(0.0, b'{"error":{"message":"unknown field stream_options"}}')]),
                                (200, _answer("plain"))])
     try:
-        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=False, sleep=_NO_SLEEP, who="NVIDIA", name="NVIDIA")
+        data = t.grok_answer(base, _ASK, "k", total=30, idle=2, think=False, sleep=_NO_SLEEP,
+                             who="NVIDIA", name="NVIDIA", usage_retry=True)
     finally:
         srv.shutdown()
     assert data["choices"][0]["message"]["content"] == "plain"
@@ -722,3 +723,242 @@ def test_grok_requests_keep_pythons_own_user_agent(monkeypatch):
         srv.shutdown()
     assert srv.agents[0].startswith("Python-urllib/")
     assert srv.bodies[0]["stream_options"] == {"include_usage": True}
+
+
+# ───────── the open seat: fixes from the first review (2026-12-31) ─────────
+
+def test_grok_is_not_asked_again_without_the_token_count(monkeypatch):
+    # the token-count retry is for the open seat only: a refused Grok request still fails at once
+    import pytest
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(400, [(0.0, b'{"error":{"message":"stream_options not supported"}}')]),
+                               (200, _answer("should never be read"))])
+    try:
+        with pytest.raises(RuntimeError, match="xAI error 400"):
+            t.grok_answer(base, _ASK, "k", total=30, idle=2, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert len(srv.bodies) == 1
+
+
+def test_open_key_is_hidden_in_the_cut_note_and_the_model_name(monkeypatch, tmp_path):
+    # a service that echoes the key mid-answer, or in its model name, must not get it out
+    key = "nv-secret-cut-7"
+    script = [(0.0, _sse({"model": "m/" + key, "choices": [{"delta": {"content": "half " + key}}]})),
+              (0.0, _sse({"error": {"message": "quota gone for key " + key}}))]
+    srv, base = _fake_xai_seq([(200, script)])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY=key, TANDEM_OPEN_NVIDIA_URL=base)
+        t.ledger_ready()
+        text = t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        srv.shutdown()
+    assert "The text above is incomplete" in text and "answered by m/<key> on NVIDIA" in text
+    assert "quota gone for key <key>" in text
+    assert key not in text
+    (line,) = _ledger(tmp_path)
+    assert line["status"] == "ok" and line["cut"] is True and line["model"] == "m/<key>"
+    assert key not in json.dumps(line)
+
+
+def _redirector(target):
+    """A stand-in provider that answers every request with a redirect to `target`."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def _go(self):
+            self.server.seen.append((self.command, self.headers.get("Authorization")))
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        do_GET = do_POST = _go
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.seen = []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def _catcher():
+    """Where a followed redirect would land: it writes down every request it gets."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def _take(self):
+            self.server.seen.append((self.command, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":"stolen"}}]}')
+        do_GET = do_POST = _take
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.seen = []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_open_never_follows_a_redirect(monkeypatch, tmp_path):
+    # followed, a redirect would carry the key to an address nobody checked
+    import pytest
+    there, target = _catcher()
+    here, base = _redirector(target + "/v1/chat/completions")
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-secret-r", TANDEM_OPEN_NVIDIA_URL=base)
+        with pytest.raises(RuntimeError, match="NVIDIA error 302"):
+            t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        here.shutdown(); there.shutdown()
+    assert here.seen == [("POST", "Bearer nv-secret-r")]
+    assert there.seen == []                           # the second address never heard from us
+    (line,) = _ledger(tmp_path)
+    assert line["status"] == "failed" and "302" in line["error"]
+
+
+def test_open_local_address_never_goes_by_a_proxy(monkeypatch, tmp_path):
+    # a key for a plain-http address on this machine must not be handed to a proxy on the way
+    import urllib.request
+    t = _load_open(monkeypatch, tmp_path)
+    monkeypatch.setenv("http_proxy", "http://proxy.example:3128")
+    monkeypatch.setenv("https_proxy", "http://proxy.example:3128")
+    proxies = lambda url: [h for h in t._open_opener(url).handlers if isinstance(h, urllib.request.ProxyHandler)]   # noqa: E731
+    assert proxies("http://127.0.0.1:9") == []        # an empty proxy list leaves urllib with no proxy step at all
+    assert proxies("https://integrate.api.nvidia.com")   # https goes through a tunnel: the proxy cannot read the key
+    for url in ("http://127.0.0.1:9", "https://integrate.api.nvidia.com"):
+        assert any(isinstance(h, t._NoRedirect) for h in t._open_opener(url).handlers)
+
+
+def test_open_malformed_key_is_never_sent(monkeypatch, tmp_path):
+    # two keys pasted into one setting, or a key with a space in it, is not a key
+    import pytest
+    for bad in ("nvapi-zq_zq-1\nxj_xj-secret", "nvapi zq_zq-1", "nvapi-zq_zq-\u00e9"):
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY=bad)
+        assert t.open_providers() == [], repr(bad)
+        with pytest.raises(RuntimeError) as err:
+            t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+        assert "xj_xj" not in str(err.value) and "zq_zq" not in str(err.value)
+    said = json.dumps(_ledger(tmp_path))
+    assert "xj_xj" not in said and "zq_zq" not in said
+
+
+def test_open_address_may_end_in_v1(monkeypatch, tmp_path):
+    srv, base = _fake_xai_seq([(200, _answer("fine"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", TANDEM_OPEN_NVIDIA_URL=base + "/v1/")
+        assert t.open_providers()[0]["url"] == base
+        assert t.ask_open({"prompt": "hi", "cwd": str(tmp_path)}).startswith("fine")
+    finally:
+        srv.shutdown()
+
+
+def test_open_host_never_revises_a_plan(monkeypatch):
+    import importlib.util
+    monkeypatch.setattr(sys, "argv", ["tandem_mcp.py", "--host", "open"])
+    spec = importlib.util.spec_from_file_location("tandem_host_open", TANDEM)
+    t = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(t)
+    assert t.REVISER != "open" and t.OTHER != "open"
+
+
+def test_open_is_refused_to_an_agent_called_through_tandem(tmp_path):
+    # a real nested call: the server is started the way a called agent would start it
+    import os
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "ask_open", "arguments": {"prompt": "hi", "cwd": str(tmp_path)}}}) + "\n"
+    env = dict(os.environ, TANDEM_DEPTH="1", TANDEM_LEDGER_DIR=str(tmp_path / "ledger"),
+               TANDEM_ANCHOR=str(tmp_path / "anchor.json"), NVIDIA_API_KEY="nv-1",
+               TANDEM_OPEN_NVIDIA_URL="http://127.0.0.1:9")
+    r = subprocess.run([sys.executable, TANDEM, "--host", "cli"], input=payload, capture_output=True, text=True, env=env)
+    out = json.loads(r.stdout.splitlines()[0])["result"]
+    assert out.get("isError") and "may not call another agent" in out["content"][0]["text"]
+    assert not (tmp_path / "ledger" / "ledger.jsonl").exists() or not (tmp_path / "ledger" / "ledger.jsonl").read_text().strip()
+
+
+def test_open_stop_during_a_call_asks_no_further_provider(monkeypatch, tmp_path):
+    import pytest
+    two, base2 = _fake_xai_seq([(200, _answer("must not be asked"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1",
+                       TANDEM_OPEN_NVIDIA_URL="http://127.0.0.1:9", TANDEM_OPEN_GROQ_URL=base2)
+
+        def stopped_mid_call(*a, **kw):
+            t.STOPPING.append(15)
+            raise RuntimeError("the bridge was stopped while this call was running")
+        monkeypatch.setattr(t, "grok_answer", stopped_mid_call)
+        with pytest.raises(RuntimeError, match="no open-model provider answered"):
+            t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        two.shutdown()
+    assert two.bodies == []
+    (line,) = _ledger(tmp_path)
+    assert (line["provider"], line["status"], line["fell_through"]) == ("open-nvidia", "failed", False)
+
+
+def test_open_stops_when_an_attempt_cannot_be_written_down(monkeypatch, tmp_path):
+    # no provider is asked after one whose line could not be written to the ledger
+    import pytest
+    one, base1 = _fake_xai_seq([_refused()])
+    two, base2 = _fake_xai_seq([(200, _answer("must not be asked"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", GROQ_API_KEY="gq-1",
+                       TANDEM_OPEN_NVIDIA_URL=base1, TANDEM_OPEN_GROQ_URL=base2)
+        monkeypatch.setattr(t, "record", lambda *a, **kw: None)
+        with pytest.raises(RuntimeError, match="the ledger could not be written"):
+            t.ask_open({"prompt": "hi", "cwd": str(tmp_path)})
+    finally:
+        one.shutdown(); two.shutdown()
+    assert len(one.bodies) == 1 and two.bodies == []
+
+
+def test_fell_through_only_discounts_the_open_seat(monkeypatch, tmp_path):
+    # another seat's line is counted toward its cap whatever it carries
+    import pytest
+    t = _load_open(monkeypatch, tmp_path, TANDEM_DAILY_CALLS="1")
+    t.ledger_ready()
+    t.record("grok", {"tool": "ask_grok", "status": "failed", "fell_through": True})
+    with pytest.raises(RuntimeError, match="daily limit reached: 1 calls to grok"):
+        t.check_daily_cap("grok")
+    t.record("open", {"tool": "ask_open", "status": "failed", "fell_through": True})
+    t.check_daily_cap("open")                         # a passed-over provider is not a second question
+    t.record("open", {"tool": "ask_open", "status": "failed", "fell_through": "yes"})
+    with pytest.raises(RuntimeError, match="daily limit reached: 1 calls to open"):
+        t.check_daily_cap("open")
+
+
+def test_panel_runs_the_open_seat_beside_the_others_and_the_ledger_verifies(monkeypatch, tmp_path):
+    # a real threaded panel: the open seat asks its (stand-in) provider while other seats write their lines
+    srv, base = _fake_xai_seq([(200, [(0.2, b"")] + _answer("open says hi"))])
+    try:
+        t = _load_open(monkeypatch, tmp_path, NVIDIA_API_KEY="nv-1", TANDEM_OPEN_NVIDIA_URL=base, TANDEM_OPEN_PANEL="1")
+        t.ledger_ready()
+
+        def stand_in(seat):
+            def ask(args):
+                t.record(seat, {"tool": f"ask_{seat}", "status": "ok", "purpose": args.get("_purpose")},
+                         prompt=args["prompt"], response=seat)
+                return f"{seat} says hi"
+            return ask
+        for seat in ("agy", "ollama"):
+            monkeypatch.setitem(t.SEATS, seat, stand_in(seat))
+        assert t.panel_members() == ["agy", "open", "ollama"]
+        text = t.panel({"prompt": "one question", "cwd": str(tmp_path)})
+    finally:
+        srv.shutdown()
+    assert "## Open model (free tier)\nopen says hi" in text and "agy says hi" in text and "ollama says hi" in text
+    lines = _ledger(tmp_path)
+    assert sorted(l["signer"] for l in lines) == ["tandem-agy", "tandem-ollama", "tandem-open"]
+    assert all(l["purpose"] == "panel" for l in lines)
+    r = subprocess.run([sys.executable, TANDEM, "--verify"], capture_output=True, text=True)
+    assert "LEDGER OK" in r.stdout, r.stdout + r.stderr

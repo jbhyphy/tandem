@@ -137,7 +137,7 @@ The ledger's latest state is also noted in `~/.tandem/anchor.json` (`TANDEM_ANCH
 - Cloud agents are called read-only. They can read files and answer. They cannot edit, run commands or send anything. The one exception is `delegate_edit`, where the other agent may write, and only inside its own worktree.
 - An agent that was itself called through tandem cannot call another cloud agent, so two agents cannot loop on each other.
 - Each cloud seat, the open seat included, has a daily call ceiling (40 by default), so a runaway agent cannot spend another one's plan. The local Ollama seat has no ceiling.
-- An API key is sent only over https, or to this machine. A key that a service echoes back is replaced with `<key>` before an error is shown or written to the ledger.
+- The open seat sends its key only over https, or over plain http to this machine with no proxy in between. It refuses redirects, because a followed redirect would carry the key to an address nobody checked. It never sends a key that has a space, a line break or a non-ASCII character in it. If a provider echoes the key back, it is replaced with `<key>` in the answer, the error and the ledger line. These rules are the open seat's only: the Grok seat sends its key to `XAI_BASE_URL` as given.
 - `delegate_edit` only works inside a git repository and only ever writes to a separate worktree.
 - `local_search` skips files that look like secrets.
 
@@ -159,13 +159,13 @@ Added 2026-12-31. `ask_open` asks a free hosted open model, so a panel can hear 
 
 1. **Providers are tried in order.** NVIDIA, then Groq, then Cerebras. A provider is used only when its key is found: in the environment, in the Verified Work Record `.env`, in `~/.env`, or in the macOS Keychain items named in `TANDEM_<NAME>_KEYCHAIN`.
 2. **Any failure moves on to the next provider.** A busy or silent provider is tried once more first. A refused request (bad key, unknown model) is not tried again on that provider, but the next provider is still asked, because its key and model are its own.
-3. **Every provider that was asked is written down.** Each one that did not answer gets its own failed line in the ledger. Those lines are marked `fell_through` and do not count toward the daily ceiling, so one question counts once.
+3. **Every provider that was asked is written down.** Each one that did not answer gets its own failed line in the ledger. Those lines are marked `fell_through` and do not count toward the daily ceiling, so one question counts once. If such a line cannot be written, no further provider is asked.
 4. **The answer says who gave it.** It ends with a note naming the model and the provider, and any provider that failed first.
 5. **It never reviews, debates or edits.** It cannot read files, so `review`, `plan_debate` and `delegate_edit` never use it.
 
 It is not private. Free tiers may use what they are sent to improve their products, and every seat call carries a short project brief. For that reason `panel` leaves the open seat out unless you set `TANDEM_OPEN_PANEL=1`. Use `ask_ollama` for anything that must stay on the machine.
 
-Pass `provider` to ask one provider only, with no fallback. Pass `model` to name a model for the first provider tried; a fallback provider always uses its own. Another OpenAI-style service can be added by name: list it in `TANDEM_OPEN_PROVIDERS`, set `TANDEM_OPEN_<NAME>_URL` and `TANDEM_OPEN_<NAME>_MODEL`, and put its key in `<NAME>_API_KEY`.
+Pass `provider` to ask one provider only, with no fallback. Pass `model` to name a model for the first provider tried; a fallback provider always uses its own. Another OpenAI-style service can be added by name: list it in `TANDEM_OPEN_PROVIDERS`, set `TANDEM_OPEN_<NAME>_URL` (the address up to, with or without, `/v1`) and `TANDEM_OPEN_<NAME>_MODEL`, and put its key in `<NAME>_API_KEY`.
 
 Free limits and model lists change without notice. If a default model is retired, set `TANDEM_OPEN_<NAME>_MODEL`.
 
@@ -194,9 +194,9 @@ Set these in the environment, or in a `tandem.local.json` file beside the script
 | `TANDEM_OPEN_PANEL` | (unset) | Set to `1` to let `panel` ask the open seat too |
 | `TANDEM_OPEN_PROVIDERS` | `nvidia,groq,cerebras` | The open seat's providers, in the order they are tried |
 | `TANDEM_OPEN_<NAME>_MODEL` | NVIDIA `nvidia/nemotron-3-ultra-550b-a55b`, Groq `openai/gpt-oss-120b`, Cerebras `gpt-oss-120b` | Model for one provider, for example `TANDEM_OPEN_NVIDIA_MODEL` |
-| `TANDEM_OPEN_<NAME>_URL` | each provider's own address | Another address for one provider. Must be https, or http on this machine |
+| `TANDEM_OPEN_<NAME>_URL` | each provider's own address | Another address for one provider, with or without a trailing `/v1` (tandem adds `/v1/chat/completions`). Must be https, or http on this machine |
 | `TANDEM_<NAME>_KEYCHAIN` | (unset) | macOS Keychain items to try for one provider's key, for example `TANDEM_NVIDIA_KEYCHAIN`, as `service:account`, comma separated |
-| `TANDEM_OPEN_TIMEOUT` | `300` | Most seconds one provider may take, its retries included |
+| `TANDEM_OPEN_TIMEOUT` | `300` | The time limit for one provider, in seconds, its retries included. A streamed answer is held to it; a provider that answers in one piece and sends it slowly can run past it |
 | `TANDEM_OPEN_IDLE` | `120` | Seconds a provider may send nothing before an attempt is stopped as hung |
 | `TANDEM_OPEN_RETRIES` | `1` | Extra attempts on one provider before the next is tried |
 | `TANDEM_VWR_DIR` | `~/.vwr/app` | A Verified Work Record checkout (optional, below) |

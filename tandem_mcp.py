@@ -529,7 +529,8 @@ def check_daily_cap(signer):
         except Exception:
             continue
         if e.get("signer") == f"tandem-{signer}" and e.get("tool") in ("ask_agy", "ask_claude", "ask_grok", "ask_open") \
-                and str(e.get("ts", "")).startswith(today) and not e.get("fell_through"):
+                and str(e.get("ts", "")).startswith(today) \
+                and not (e.get("tool") == "ask_open" and e.get("fell_through") is True):
             used += 1
     if used >= DAILY_CAP:
         raise RuntimeError(f"daily limit reached: {used} calls to {signer} today (limit {DAILY_CAP}). "
@@ -819,7 +820,7 @@ class GrokTransient(RuntimeError):
 
 
 def xai_chat(base, body, api_key, total=None, idle=None, think=None,
-             who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", usage_chunk=True, agent=None):
+             who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", usage_chunk=True, agent=None, opener=None):
     """One streamed attempt at a chat answer from xAI, returned in the usual one-piece shape.
 
     Changed 2026-12-27: the answer is streamed. Grok sends its thinking as it goes, so a slow answer
@@ -835,7 +836,8 @@ def xai_chat(base, body, api_key, total=None, idle=None, think=None,
     The open seat uses this reader too: `who` (the service), `name` (the model seat) and `knob`
     (the setting that raises the limit) only change the wording of messages. `usage_chunk=False`
     leaves out the request for a token count, for a service that refuses it. `agent` is a
-    User-Agent to send: some services turn away Python's own.
+    User-Agent to send: some services turn away Python's own. `opener` replaces urllib's default
+    way of opening the address (the open seat's refuses redirects).
     """
     total = GROK_TIMEOUT if total is None else total
     idle = max(1, min(GROK_IDLE if idle is None else idle, total))
@@ -868,7 +870,7 @@ def xai_chat(base, body, api_key, total=None, idle=None, think=None,
 
     waited = idle
     try:
-        with urllib.request.urlopen(req, timeout=idle) as r:
+        with (opener.open if opener else urllib.request.urlopen)(req, timeout=idle) as r:
             if "event-stream" not in (r.headers.get("Content-Type") or ""):
                 # an upstream that answered in one piece anyway: hold it to the same standard
                 raw = r.read()
@@ -951,7 +953,7 @@ _GROK_BUSY = (408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 5
 
 
 def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=None, sleep=time.sleep,
-                who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", agent=None):
+                who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", agent=None, opener=None, usage_retry=False):
     """Ask Grok and do what it takes to come back with an answer (added 2026-12-27).
 
     - A dropped line, a hung attempt, a busy server (429 or 5xx) or an empty answer is tried again,
@@ -964,8 +966,9 @@ def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=
     The result carries "attempts" and "effort" (None, or "low" when the fallback answered).
 
     `think=False` switches the lighter-thinking step off (the open seat: its models differ on that
-    setting). A service that refuses the token-count request is asked again without it.
-    `who`, `name` and `knob` only change the wording of messages. `agent` is a User-Agent to send.
+    setting). With `usage_retry=True` (the open seat only) a service that refuses the token-count
+    request is asked again without it. `who`, `name` and `knob` only change the wording of
+    messages. `agent` is a User-Agent to send and `opener` is passed on to xai_chat.
     """
     total = GROK_TIMEOUT if total is None else total
     think = None if think is False else (GROK_THINK if think is None else think)
@@ -982,7 +985,7 @@ def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=
         try:
             data = xai_chat(base, dict(body, reasoning_effort=effort) if effort else body, api_key,
                             total=left, idle=idle, think=think if (think is not None and think < left) else None,
-                            who=who, name=name, knob=knob, usage_chunk=usage_chunk, agent=agent)
+                            who=who, name=name, knob=knob, usage_chunk=usage_chunk, agent=agent, opener=opener)
             if isinstance(data, dict):
                 data["attempts"], data["effort"] = attempts, effort
             return data
@@ -996,7 +999,7 @@ def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=
             if effort and e.code == 400 and "reasoning_effort" in text:
                 effort, last = None, "this model has no lighter thinking setting"
                 continue
-            if usage_chunk and e.code in (400, 422) and "stream_options" in text:
+            if usage_retry and usage_chunk and e.code in (400, 422) and "stream_options" in text:
                 usage_chunk, last = False, "this service does not take the token-count request"
                 continue
             if e.code not in _GROK_BUSY:
@@ -1153,11 +1156,14 @@ def open_providers():
             continue
         base, up = OPEN_BUILTIN.get(pid, {}), pid.upper()
         url = (os.environ.get(f"TANDEM_OPEN_{up}_URL", "").strip() or base.get("url", "")).rstrip("/")
+        if url.endswith("/v1"):                      # the usual OpenAI-style address: /v1 is added when asking
+            url = url[:-3].rstrip("/")
         model = os.environ.get(f"TANDEM_OPEN_{up}_MODEL", "").strip() or base.get("model", "")
         if not url or not model or not _open_url_ok(url):
             continue
         key = _find_key(base.get("keys") or (f"{up}_API_KEY",), f"TANDEM_{up}_KEYCHAIN")
-        if key:
+        # a key with a space, a line break or an odd character in it is not a key: it is never sent
+        if key and re.fullmatch(r"[\x21-\x7e]{1,512}", key):
             out.append({"id": pid, "name": base.get("name") or pid, "url": url, "model": model, "key": key})
     return out
 
@@ -1166,9 +1172,30 @@ def open_in_panel():
     return os.environ.get("TANDEM_OPEN_PANEL", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _no_key(text, key):
-    """An API key never reaches the ledger, an error or an answer, even when a service echoes it back."""
-    return str(text).replace(key, "<key>") if key else str(text)
+def _no_key(value, key):
+    """The open seat's API key never reaches the ledger, an error or an answer, even when a service
+    echoes it back. Text is cleaned; a dict or list is cleaned all the way down."""
+    if isinstance(value, dict):
+        return {k: _no_key(v, key) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_no_key(v, key) for v in value]
+    if isinstance(value, str):
+        return value.replace(key, "<key>") if key else value
+    return value
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None                                  # urllib then reports the 3xx as an error
+
+
+def _open_opener(url):
+    """How the open seat reaches a provider. A redirect is refused: followed, it would carry the
+    key to an address nobody checked. A plain-http address on this machine never goes by a proxy."""
+    handlers = [_NoRedirect()]
+    if not url.startswith("https://"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
 
 
 def ask_open(args):
@@ -1198,12 +1225,13 @@ def ask_open(args):
     for n, p in enumerate(providers):
         # a model the caller names is meant for the first provider; a fallback uses its own
         model = str(args["model"]) if (args.get("model") and n == 0) else p["model"]
-        t0, last = time.time(), n == len(providers) - 1
+        t0, last, key = time.time(), n == len(providers) - 1, p["key"]
         try:
             stop_check()
-            data = grok_answer(p["url"], {"model": model, "messages": messages}, p["key"],
+            data = grok_answer(p["url"], {"model": model, "messages": messages}, key,
                                total=OPEN_TIMEOUT, idle=OPEN_IDLE, think=False, retries=OPEN_RETRIES,
-                               who=p["name"], name=p["name"], knob="TANDEM_OPEN_TIMEOUT", agent=OPEN_AGENT)
+                               who=p["name"], name=p["name"], knob="TANDEM_OPEN_TIMEOUT", agent=OPEN_AGENT,
+                               opener=_open_opener(p["url"]), usage_retry=True)
             if not isinstance(data, dict):
                 raise RuntimeError(f"{p['name']} returned an unexpected answer shape")
             try:
@@ -1216,26 +1244,31 @@ def ask_open(args):
             # every provider that was asked and did not answer gets its own line. The next one is
             # then tried, whatever went wrong: a bad key or a retired model here says nothing about it.
             stopping = bool(STOPPING)
-            msg = " ".join(_no_key(e, p["key"]).split())   # one line: some services end theirs with a newline
-            record("open", {"tool": "ask_open", "provider": f"open-{p['id']}", "status": "failed", "error": msg[:300],
-                            "purpose": args.get("_purpose") or "ask",
-                            "model": None, "model_requested": model,
-                            "cwd": folder, "project": project,
-                            "seconds": round(time.time() - t0, 1), "vwr": None,
-                            # one question, several providers: only the last failure counts toward the daily cap
-                            "fell_through": not (last or stopping)}, prompt=args["prompt"])
+            msg = " ".join(_no_key(str(e), key).split())   # one line: some services end theirs with a newline
             errors.append(f"{p['name']}: {msg[:300]}")
+            written = record("open", _no_key({
+                "tool": "ask_open", "provider": f"open-{p['id']}", "status": "failed", "error": msg[:300],
+                "purpose": args.get("_purpose") or "ask",
+                "model": None, "model_requested": model,
+                "cwd": folder, "project": project,
+                "seconds": round(time.time() - t0, 1), "vwr": None,
+                # one question, several providers: only the last failure counts toward the daily cap
+                "fell_through": not (last or stopping)}, key), prompt=args["prompt"])
             if stopping:
                 break
+            if written is None and not last:
+                # this attempt could not be written down, so no further provider is asked
+                errors.append("stopped here: the ledger could not be written")
+                break
             continue
-        text = _no_key(text, p["key"])
         answered = str(data.get("model") or model)
         if data.get("cut"):
             text += f"\n\n(Note from tandem: {data['cut']} The text above is incomplete.)"
         text += f"\n\n(Note from tandem: answered by {answered} on {p['name']}"
         text += (f", after these did not answer: {'; '.join(errors)}.)" if errors else ".)")
+        text = _no_key(text, key)                    # last, so no note added above can carry the key either
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        record("open", {
+        record("open", _no_key({
             "tool": "ask_open", "provider": f"open-{p['id']}", "status": "ok",
             "purpose": args.get("_purpose") or "ask",
             "model": answered, "model_requested": args.get("model"),
@@ -1245,7 +1278,7 @@ def ask_open(args):
             "seconds": round(time.time() - t0, 1),
             "vwr": {"path": OPEN_VIA, "session": None},
             "attempts": data.get("attempts"), "cut": bool(data.get("cut")), "providers_tried": n + 1,
-        }, prompt=args["prompt"], response=text)
+        }, key), prompt=args["prompt"], response=text)
         return text
     raise RuntimeError("no open-model provider answered. " + " | ".join(errors))
 
@@ -1263,7 +1296,7 @@ CLOUD_SEATS = ("claude", "agy", "grok")
 # the cloud agent used for review / debate / hand-off: never the caller
 OTHER = next((s for s in CLOUD_SEATS if s != HOST), "claude")
 # plan_debate revises as the caller when the caller is a seat; a terminal host revises as the next cloud seat
-REVISER = HOST if HOST in SEATS else next((s for s in CLOUD_SEATS if s != OTHER), "claude")
+REVISER = HOST if (HOST in SEATS and HOST != "open") else next((s for s in CLOUD_SEATS if s != OTHER), "claude")
 
 
 def panel_members():
