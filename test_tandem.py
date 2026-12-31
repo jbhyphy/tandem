@@ -1264,6 +1264,27 @@ def test_the_root_folder_claims_nothing_however_it_is_written(tmp_path):
     spec.loader.exec_module(vl)
     proj = tmp_path / "work" / "alpha"
     proj.mkdir(parents=True)
-    for root in ("/", "//", "/.", "/./", "-", "-/"):
-        (tmp_path / "profile.json").write_text(json.dumps({"projects": [{"slug": "root", "dir": root}]}))
-        assert vl.vwr_project(str(proj.resolve()), str(tmp_path), str(tmp_path / "home")) is None, root
+    import os
+    for root in ("/", "//", "///", "/.", "/./", "//.", "//..", "/..", "-", "-/"):
+        for key in ("dir", "codeDir"):
+            (tmp_path / "profile.json").write_text(json.dumps({"projects": [{"slug": "root", key: root}]}))
+            # the folder this runs in is asked too: "//" used to be read as "" and so as this folder
+            for folder in (str(proj.resolve()), os.getcwd(), os.path.join(os.getcwd(), "sub")):
+                assert vl.vwr_project(folder, str(tmp_path), str(tmp_path / "home")) is None, (root, key, folder)
+
+
+def test_agy_allowance_in_an_unknown_shape_lets_the_call_go_ahead(monkeypatch, tmp_path):
+    import pytest
+    import types
+    t = _load_open(monkeypatch, tmp_path)
+
+    def answer(obj):
+        monkeypatch.setattr(t, "_run", lambda *a, **k: types.SimpleNamespace(stdout=obj if isinstance(obj, str) else json.dumps(obj)))
+    for odd in ("not json", {"command": {"data": {"groups": None}}}, {"command": {"data": {"groups": "x"}}},
+                {"command": {"data": {"groups": [None, 7, {"buckets": None}, {"buckets": [None, "b", 3]}, {"buckets": {"a": 1}}]}}},
+                {"command": None}, [], {"command": {"data": {"groups": [{"buckets": [{"remaining_fraction": 0.4}]}]}}}):
+        answer(odd)
+        t.check_agy_quota("agy")                        # could not read it, or there is room: no refusal
+    answer({"command": {"data": {"groups": [None, {"buckets": [{"remaining_fraction": 0, "reset_time": "soon"}]}]}}})
+    with pytest.raises(RuntimeError, match="weekly allowance is used up"):
+        t.check_agy_quota("agy")

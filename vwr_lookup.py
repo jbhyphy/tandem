@@ -97,7 +97,9 @@ def vwr_project(folder, vwr_dir, home):
             if not d or not isinstance(d, str):
                 continue
             if d.startswith("/"):
-                if os.path.normpath(d) == "/":     # the root, however it is written, would claim every folder
+                # the root, however it is written ("/", "//", "/.", "//.."), would claim every folder.
+                # normpath keeps exactly two leading slashes, so they are collapsed first.
+                if os.path.normpath("/" + d.lstrip("/")) == "/" or not d.rstrip("/"):
                     continue
                 for f in forms(d.rstrip("/"), home):
                     by_path.setdefault(f, slug)

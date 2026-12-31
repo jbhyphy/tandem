@@ -558,9 +558,11 @@ def check_agy_quota(exe):
         groups = json.loads(out)["command"]["data"]["groups"]
     except Exception:
         return                      # could not read the allowance: let the call itself decide
-    for g in groups:
-        for b in g.get("buckets", []):
-            if b.get("remaining_fraction") == 0:
+    # an answer in a shape this does not know is "could not read", not a crash
+    for g in (groups if isinstance(groups, list) else []):
+        buckets = g.get("buckets") if isinstance(g, dict) else None
+        for b in (buckets if isinstance(buckets, list) else []):
+            if isinstance(b, dict) and b.get("remaining_fraction") == 0:
                 raise RuntimeError(
                     f"Antigravity's weekly allowance is used up (all Gemini models share it). "
                     f"It resets at {b.get('reset_time')}. No call was made. Do not retry before then: "
