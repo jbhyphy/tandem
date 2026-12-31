@@ -110,7 +110,8 @@ def render(folder, slug, host=None, vwr_dir=None):
     lines = [BRIEF_MARK]
     folder = os.path.abspath(folder) if folder else ""
     if not slug:
-        lines.append(f"No VWR project claims this folder (`{folder}`).")
+        shown = folder if len(folder) <= 400 else folder[:400] + "[cut]"     # a client can send any length
+        lines.append(f"No VWR project claims this folder (`{shown}`).")
         lines.extend(_lead_lines(host, leads))
         lines.append(BRIEF_END)
         return "\n".join(lines).strip() + "\n"
@@ -142,8 +143,9 @@ def render(folder, slug, host=None, vwr_dir=None):
     if now:
         # the now-file is cut first: it is the part that is usually long
         cut_note = "[now-file cut]"
-        room = MAX_BRIEF - len("\n".join(lines + ["Now:"])) - len(tail_text) - len(cut_note) - 8
-        if len(now) > room:
+        fits = MAX_BRIEF - len("\n".join(lines + ["Now:"])) - len(tail_text) - 2
+        room = fits - len(cut_note) - 6
+        if len(now) > fits:                      # cut only when it really does not fit
             now = (now[:max(0, room)].rstrip() + "\n" + cut_note) if room > 40 else cut_note
         lines.append("Now:")
         lines.append(now)

@@ -1036,9 +1036,9 @@ def _out_of_credit(message):
         return True
     if not re.search(r"\bxai error (403|429)\b", m):
         return False
-    if re.search(r"too many requests|rate.?limit|per (minute|second|hour|day)|requests? per", m):
+    if re.search(r"too many requests|rate.?limit|request limit|per (minute|second|hour|day)|requests? per", m):
         return False                                 # a busy moment on a funded account: wait, do not top up
-    return re.search(r"credit|balance|billing|payment required|spending limit|insufficient funds", m) is not None
+    return re.search(r"\bcredits?\b|\bbalance\b|\bbilling\b|payment required|spending limit|insufficient funds", m) is not None
 
 
 def _vwr_xai_channel():

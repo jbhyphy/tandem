@@ -102,7 +102,8 @@ def vwr_project(folder, vwr_dir, home):
                 if os.path.normpath("/" + d.lstrip("/")) == "/" or not d.rstrip("/"):
                     continue
                 for f in forms(d.rstrip("/"), home):
-                    by_path.setdefault(f, slug)
+                    if f.strip("/"):               # a link to the root (/Volumes/Macintosh HD) is the root too
+                        by_path.setdefault(f, slug)
             elif d.rstrip("/") and d.rstrip("/") != "-":   # "-" is the root in VWR's encoded form
                 by_code.setdefault(d.rstrip("/"), slug)
     for start in forms(folder, home):

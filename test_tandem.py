@@ -1089,6 +1089,8 @@ def test_grok_out_of_credit_reads_as_that(monkeypatch, tmp_path):
     assert not t._out_of_credit("Grok failed 3 times in a row (last: xAI error 429: rate limit reached for your billing tier)")
     assert not t._out_of_credit("xAI error 403: this key may not use that model")
     assert t._out_of_credit("xAI error 403: your team has no credits left")
+    assert not t._out_of_credit("xAI error 403: <html>denied by load balancer")
+    assert not t._out_of_credit("xAI error 429: request limit reached; purchase credits to raise your tier")
     srv, base = _fake_xai_seq([(402, [(0.0, b'{"error":"Your team has run out of credits"}')])])
     try:
         monkeypatch.setattr(t, "XAI_URL", base)
@@ -1265,7 +1267,9 @@ def test_the_root_folder_claims_nothing_however_it_is_written(tmp_path):
     proj = tmp_path / "work" / "alpha"
     proj.mkdir(parents=True)
     import os
-    for root in ("/", "//", "///", "/.", "/./", "//.", "//..", "/..", "-", "-/"):
+    link = tmp_path / "link-to-root"
+    os.symlink("/", str(link))
+    for root in ("/", "//", "///", "/.", "/./", "//.", "//..", "/..", "-", "-/", str(link), str(link) + "/"):
         for key in ("dir", "codeDir"):
             (tmp_path / "profile.json").write_text(json.dumps({"projects": [{"slug": "root", key: root}]}))
             # the folder this runs in is asked too: "//" used to be read as "" and so as this folder
@@ -1288,3 +1292,8 @@ def test_agy_allowance_in_an_unknown_shape_lets_the_call_go_ahead(monkeypatch, t
     answer({"command": {"data": {"groups": [None, {"buckets": [{"remaining_fraction": 0, "reset_time": "soon"}]}]}}})
     with pytest.raises(RuntimeError, match="weekly allowance is used up"):
         t.check_agy_quota("agy")
+
+
+def test_a_very_long_folder_from_a_client_does_not_blow_up_the_brief(tmp_path):
+    r = _brief(["--codex"], stdin=json.dumps({"cwd": "/" + "x" * 9000}), cwd=str(Path(BRIEF).parent))
+    assert r.returncode == 0 and len(r.stdout) < 2400 and "[cut]" in r.stdout
