@@ -283,6 +283,7 @@ def _fake_xai_seq(replies):
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
+            self.server.agents.append(self.headers.get("User-Agent"))
             self.server.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             reply = replies[min(len(self.server.bodies), len(replies)) - 1]
             status, script = reply[0], reply[1]
@@ -302,7 +303,7 @@ def _fake_xai_seq(replies):
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    srv.bodies = []
+    srv.bodies, srv.agents = [], []
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
@@ -544,6 +545,7 @@ def test_open_answers_from_the_first_provider(monkeypatch, tmp_path):
     assert srv.bodies[0]["model"] == "nvidia/nemotron-3-ultra-550b-a55b"
     assert srv.bodies[0]["messages"][0] == {"role": "system", "content": "be brief"}
     assert "reasoning_effort" not in srv.bodies[0]
+    assert srv.agents == ["tandem-mcp/1.3"]            # Groq's firewall turns away Python's own
     (line,) = _ledger(tmp_path)
     assert (line["tool"], line["provider"], line["status"], line["signer"]) == ("ask_open", "open-nvidia", "ok", "tandem-open")
     assert line["providers_tried"] == 1 and line["model"] == "grok-test"
@@ -708,3 +710,15 @@ def test_open_seat_has_no_lighter_thinking_step(monkeypatch):
         srv.shutdown()
     assert data["choices"][0]["message"]["content"] == "slow but whole"
     assert data["attempts"] == 1 and len(srv.bodies) == 1
+
+
+def test_grok_requests_keep_pythons_own_user_agent(monkeypatch):
+    # the open seat names itself; Grok's requests are sent as they always were
+    t = _load_tandem(monkeypatch)
+    srv, base = _fake_xai_seq([(200, _answer())])
+    try:
+        t.grok_answer(base, _ASK, "k", total=30, idle=2, sleep=_NO_SLEEP)
+    finally:
+        srv.shutdown()
+    assert srv.agents[0].startswith("Python-urllib/")
+    assert srv.bodies[0]["stream_options"] == {"include_usage": True}

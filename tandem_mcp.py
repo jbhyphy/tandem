@@ -819,7 +819,7 @@ class GrokTransient(RuntimeError):
 
 
 def xai_chat(base, body, api_key, total=None, idle=None, think=None,
-             who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", usage_chunk=True):
+             who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", usage_chunk=True, agent=None):
     """One streamed attempt at a chat answer from xAI, returned in the usual one-piece shape.
 
     Changed 2026-12-27: the answer is streamed. Grok sends its thinking as it goes, so a slow answer
@@ -834,15 +834,18 @@ def xai_chat(base, body, api_key, total=None, idle=None, think=None,
 
     The open seat uses this reader too: `who` (the service), `name` (the model seat) and `knob`
     (the setting that raises the limit) only change the wording of messages. `usage_chunk=False`
-    leaves out the request for a token count, for a service that refuses it.
+    leaves out the request for a token count, for a service that refuses it. `agent` is a
+    User-Agent to send: some services turn away Python's own.
     """
     total = GROK_TIMEOUT if total is None else total
     idle = max(1, min(GROK_IDLE if idle is None else idle, total))
     body = dict(body, stream=True)
     if usage_chunk:
         body["stream_options"] = {"include_usage": True}
-    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    if agent:
+        headers["User-Agent"] = agent
+    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
     t0 = time.time()
     # `wrote` means real answer text has arrived. Whitespace alone does not count: a stray newline
     # must not stop the lighter-thinking fallback or be handed back as "the answer".
@@ -948,7 +951,7 @@ _GROK_BUSY = (408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 5
 
 
 def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=None, sleep=time.sleep,
-                who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT"):
+                who="xAI", name="Grok", knob="TANDEM_GROK_TIMEOUT", agent=None):
     """Ask Grok and do what it takes to come back with an answer (added 2026-12-27).
 
     - A dropped line, a hung attempt, a busy server (429 or 5xx) or an empty answer is tried again,
@@ -962,7 +965,7 @@ def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=
 
     `think=False` switches the lighter-thinking step off (the open seat: its models differ on that
     setting). A service that refuses the token-count request is asked again without it.
-    `who`, `name` and `knob` only change the wording of messages.
+    `who`, `name` and `knob` only change the wording of messages. `agent` is a User-Agent to send.
     """
     total = GROK_TIMEOUT if total is None else total
     think = None if think is False else (GROK_THINK if think is None else think)
@@ -979,7 +982,7 @@ def grok_answer(base, body, api_key, total=None, idle=None, think=None, retries=
         try:
             data = xai_chat(base, dict(body, reasoning_effort=effort) if effort else body, api_key,
                             total=left, idle=idle, think=think if (think is not None and think < left) else None,
-                            who=who, name=name, knob=knob, usage_chunk=usage_chunk)
+                            who=who, name=name, knob=knob, usage_chunk=usage_chunk, agent=agent)
             if isinstance(data, dict):
                 data["attempts"], data["effort"] = attempts, effort
             return data
@@ -1132,6 +1135,7 @@ OPEN_BUILTIN = {
                  "model": "gpt-oss-120b", "keys": ("CEREBRAS_API_KEY",)},
 }
 OPEN_VIA = "direct API (not recorded in VWR channel)"
+OPEN_AGENT = "tandem-mcp/1.3"     # Groq's firewall turns away Python's own User-Agent (error 1010)
 
 
 def _open_url_ok(url):
@@ -1199,7 +1203,7 @@ def ask_open(args):
             stop_check()
             data = grok_answer(p["url"], {"model": model, "messages": messages}, p["key"],
                                total=OPEN_TIMEOUT, idle=OPEN_IDLE, think=False, retries=OPEN_RETRIES,
-                               who=p["name"], name=p["name"], knob="TANDEM_OPEN_TIMEOUT")
+                               who=p["name"], name=p["name"], knob="TANDEM_OPEN_TIMEOUT", agent=OPEN_AGENT)
             if not isinstance(data, dict):
                 raise RuntimeError(f"{p['name']} returned an unexpected answer shape")
             try:
@@ -1212,7 +1216,7 @@ def ask_open(args):
             # every provider that was asked and did not answer gets its own line. The next one is
             # then tried, whatever went wrong: a bad key or a retired model here says nothing about it.
             stopping = bool(STOPPING)
-            msg = _no_key(e, p["key"])
+            msg = " ".join(_no_key(e, p["key"]).split())   # one line: some services end theirs with a newline
             record("open", {"tool": "ask_open", "provider": f"open-{p['id']}", "status": "failed", "error": msg[:300],
                             "purpose": args.get("_purpose") or "ask",
                             "model": None, "model_requested": model,
